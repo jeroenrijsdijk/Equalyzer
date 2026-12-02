@@ -11,7 +11,8 @@ Layout of this file
   SplitPreviewDialog    equal-parts and equal-area modes
   BayPlanDialog         parking-bay mode
   _SplitEngine          the splitting itself
-  PolygonSplitter       the plugin: toolbar actions and the apply path
+  PolygonSplitter       the plugin: toolbar actions, the apply path and
+                        squaring the corners of selected polygons
 
 The exact equal-parts slicer lives in equal_parts.py and the parking-bay
 planning in parking.py; both have pure-Python cores that are tested without
@@ -27,7 +28,7 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox, QFormLayout, QDialogButtonBox, QFrame,
     QComboBox
 )
-from qgis.PyQt.QtGui import QIcon, QColor
+from qgis.PyQt.QtGui import QIcon, QColor, QKeySequence
 
 # QAction lives in QtWidgets on Qt5 and in QtGui on Qt6.
 try:
@@ -49,6 +50,10 @@ from qgis.core import (
     QgsVectorFileWriter, QgsField, QgsFeatureRequest, QgsPointLocator
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsSnapIndicator
+try:
+    from qgis.gui import QgsGui
+except ImportError:          # pragma: no cover - very old QGIS
+    QgsGui = None
 from qgis.utils import iface
 
 from .equal_parts import split_into_equal_parts
@@ -352,6 +357,10 @@ def locally_metric(layer, sample_geom=None):
     except Exception as e:
         dbg(f"locally_metric check failed, assuming metric: {e!r}")
         return True
+
+
+SQUARE_SHORTCUT = "Q"            # as in JOSM; only taken when QGIS has not used it
+SQUARE_TOLERANCE = 15.0          # degrees, the default of QGIS's own Orthogonalize
 
 
 def first_geometry(features):
@@ -3470,6 +3479,21 @@ class PolygonSplitter:
         self.toolbar.addAction(self.bays_action)
         self.actions.append(self.bays_action)
 
+        icon_path = os.path.join(os.path.dirname(__file__), 'icon_square.png')
+        self.square_action = QAction(
+            QIcon(icon_path),
+            "Square Corners",
+            self.iface.mainWindow()
+        )
+        # A stable object name lets QGIS remember a shortcut the user picks
+        # under Settings > Keyboard Shortcuts.
+        self.square_action.setObjectName("mEqualyzerSquareCorners")
+        self.square_action.triggered.connect(self.start_square)
+        self.iface.addPluginToMenu(self.menu, self.square_action)
+        self.toolbar.addAction(self.square_action)
+        self.actions.append(self.square_action)
+        self._claim_shortcut(self.square_action, SQUARE_SHORTCUT)
+
         dbg(f"Equalyzer {plugin_version()} loaded from {os.path.dirname(os.path.abspath(__file__))}")
 
         if not self._signals_connected:
@@ -3525,8 +3549,18 @@ class PolygonSplitter:
             tool._release()
             self._bay_pick_tool = None
 
+        square_action = getattr(self, "square_action", None)
+        if square_action is not None:
+            try:
+                self.iface.unregisterMainWindowAction(square_action)
+            except Exception:
+                pass
+            square_action.setShortcut(QKeySequence())
+            self.square_action = None
+
         for action in self.actions:
             self.iface.removePluginMenu(self.menu, action)
+            action.deleteLater()       # owned by the main window, not the toolbar
         self.actions = []
         # Removing the toolbar widget itself; deleting the Python name alone
         # left an empty toolbar behind on every plugin reload.
@@ -3872,6 +3906,154 @@ class PolygonSplitter:
             self._run_split(mode)
         except Exception as e:
             self._report_error("Could not start the split", e)
+
+    # ------------------------------------------------------------------
+    # Square corners
+    # ------------------------------------------------------------------
+
+    def _shortcut_owner(self, sequence, ignore_name=""):
+        """Name of whatever already uses this key sequence in QGIS, or None.
+
+        Actions named `ignore_name` are ours, left over from an earlier load
+        of the plugin, and do not count.
+        """
+        key = QKeySequence(sequence)
+        try:
+            manager = QgsGui.shortcutsManager() if QgsGui is not None else None
+        except Exception:
+            manager = None
+        if manager is not None:
+            for getter in ("actionForSequence", "shortcutForSequence"):
+                try:
+                    found = getattr(manager, getter)(key)
+                except Exception:
+                    found = None
+                if found is not None and (not ignore_name or found.objectName() != ignore_name):
+                    name = ""
+                    try:
+                        name = found.text().replace("&", "")
+                    except Exception:
+                        pass
+                    return name or found.objectName() or "another command"
+        try:
+            for action in self.iface.mainWindow().findChildren(QAction):
+                if action.objectName() == ignore_name and ignore_name:
+                    continue
+                if action.shortcut() == key:
+                    return action.text().replace("&", "") or action.objectName() or "another command"
+        except Exception:
+            pass
+        return None
+
+    def _claim_shortcut(self, action, sequence):
+        """Give `action` this shortcut, but only if nothing in QGIS uses it.
+
+        The action is registered with QGIS's shortcut manager either way, so
+        the user can set or change its shortcut under Settings > Keyboard
+        Shortcuts. Returns True when the shortcut was taken.
+        """
+        owner = self._shortcut_owner(sequence, ignore_name=action.objectName())
+        default = "" if owner else sequence
+        try:
+            self.iface.registerMainWindowAction(action, default)
+        except Exception:
+            if default:
+                action.setShortcut(QKeySequence(default))
+        if owner:
+            note = (f"Shortcut {sequence} is already used by '{owner}'; give "
+                    f"'{action.text()}' its own under Settings > Keyboard Shortcuts.")
+            QgsMessageLog.logMessage(note, "Equalyzer", Qgis.MessageLevel.Info)
+            action.setToolTip(f"{action.text()} (no shortcut: {sequence} is taken)")
+        else:
+            action.setToolTip(f"{action.text()} ({sequence})")
+        return not owner
+
+    def start_square(self):
+        try:
+            self._square_selection()
+        except Exception as e:
+            self._report_error("Could not square the polygons", e)
+
+    def _square_selection(self):
+        """Give the selected polygons of the active layer right angles.
+
+        Uses QGIS's own orthogonalisation (the Orthogonalize algorithm):
+        corners within the tolerance of a right angle or a straight line are
+        adjusted, others are left as they are. Works in a metric frame when
+        the layer's coordinates are not ground metres, since a right angle
+        in degrees is not a right angle on the ground. The change goes into
+        the edit buffer as one undoable step and is never saved here.
+        """
+        bar = self.iface.messageBar()
+        layer = self.iface.activeLayer()
+        if (layer is None or layer.type() != LAYER_VECTOR
+                or layer.geometryType() != GEOM_POLYGON):
+            bar.pushMessage("Equalyzer", "Make a polygon layer active and select "
+                            "the polygons to square.", Qgis.MessageLevel.Warning, 5)
+            return
+
+        features = [f for f in layer.selectedFeatures()
+                    if f.geometry() is not None and not f.geometry().isEmpty()]
+        if not features:
+            bar.pushMessage("Equalyzer", "Select the polygons to square first.",
+                            Qgis.MessageLevel.Warning, 5)
+            return
+
+        try:
+            tolerance = float(QSettings().value("Equalyzer/squareTolerance", SQUARE_TOLERANCE))
+        except Exception:
+            tolerance = SQUARE_TOLERANCE
+
+        to_work, from_work, _work = metric_work_transforms(layer, first_geometry(features))
+        wkb_type = layer.wkbType()
+        changes = {}
+        unchanged = 0
+        for feature in features:
+            work = to_work_crs(feature.geometry(), to_work)
+            squared = work.orthogonalize(1e-8, 1000, tolerance)
+            if squared is None or squared.isNull() or squared.isEmpty():
+                dbg(f"orthogonalize gave nothing for fid={feature.id()}")
+                unchanged += 1
+                continue
+            try:
+                moved = squared.hausdorffDistance(work)
+            except Exception:
+                moved = 1.0
+            if moved < 1e-6 * max(1.0, work.boundingBox().width(), work.boundingBox().height()):
+                unchanged += 1           # already square, or corners beyond the tolerance
+                continue
+            fitted = self._fit_to_layer(to_work_crs(squared, from_work), wkb_type)
+            if len(fitted) != 1:
+                unchanged += 1
+                continue
+            changes[feature.id()] = fitted[0]
+
+        if not changes:
+            bar.pushMessage(
+                "Equalyzer",
+                f"Nothing to square: the selected polygon(s) are square already, or "
+                f"their corners are more than {tolerance:g}° off a right angle.",
+                Qgis.MessageLevel.Info, 5)
+            return
+
+        ok, info = self._edit_source_layer(
+            layer,
+            lambda target: all(target.changeGeometry(fid, geom) for fid, geom in changes.items()),
+            f"Equalyzer: square {len(changes)} polygon(s)",
+        )
+        if not ok:
+            bar.pushMessage("Equalyzer", info, Qgis.MessageLevel.Critical, 8)
+            return
+
+        layer.triggerRepaint()
+        text = f"Squared {len(changes)} polygon(s)."
+        if unchanged:
+            text += (f" {unchanged} left as they were: square already, or corners more "
+                     f"than {tolerance:g}° off a right angle.")
+        text += " Ctrl+Z takes it back."
+        if info:
+            text += " Edit mode was switched on."
+        bar.pushMessage("Equalyzer", text, Qgis.MessageLevel.Success, 5)
 
     def start_bays(self):
         try:
