@@ -1,8 +1,9 @@
 # Equalyzer
 
 A QGIS plugin that splits polygons into equal parts, into parts of a given
-area, or into parking bays. It works in QGIS 3.16 and later and in QGIS 4,
-and in projected as well as geographic coordinate systems.
+area, or into parking bays, and squares the corners of hand-drawn polygons
+with one key. It works in QGIS 3.16 and later and in QGIS 4, and in
+projected as well as geographic coordinate systems.
 
 ![Three parking strips divided by Equalyzer](docs/parking-bays.png)
 
@@ -18,6 +19,8 @@ slanted, the bays follow them.*
   over a single strip. Equalyzer works out whether it holds perpendicular or
   parallel bays and how many, then cuts it across its own axis, following
   slanted ends where the strip has them.
+- **Square corners with one key.** Press **Q** and the selected polygons get
+  right angles, the way the Q key works in JOSM.
 - **Exactly equal parts.** Cut positions are solved in closed form from the
   polygon's area profile, so parts are equal to within rounding, not
   approximately.
@@ -62,7 +65,7 @@ QGIS 3 and QGIS 4 keep their plugins in separate profile folders. If you use
 both, install Equalyzer in each; otherwise one of them keeps running an older
 copy, recognisable by a missing *Split into Parking Bays* button.
 
-The three actions appear on the *Equalyzer* toolbar and under *Plugins ▸
+The four actions appear on the *Equalyzer* toolbar and under *Plugins ▸
 Equalyzer*.
 
 ## Parking bays
@@ -160,6 +163,32 @@ ends (30°)`, and flags:
   means a curve or a ragged outline.
 
 All values are remembered between sessions.
+
+## Square corners
+
+Select one or more polygons and press **Square Corners**, or **Q**. Only the
+selected polygons change. A strip you drew by hand gets right angles, and
+can go straight on to *Split into Parking Bays*.
+
+- It uses QGIS's own *Orthogonalize*: corners within 15° of a right angle,
+  or of a straight line, are squared. Corners further off are left as they
+  are, so the slanted ends of a parallelogram strip stay slanted.
+- The right angles are right on the ground, also for a layer in degrees or
+  Web Mercator; see *Coordinate systems*.
+- The change goes into the layer's edit buffer as one step: **Ctrl+Z**
+  takes it back, *Save Layer Edits* keeps it. Edit mode is switched on if
+  it was off; Equalyzer never saves the layer.
+- Only the selected polygons move. A neighbour that shared their corners
+  does not move along, so check for gaps or overlaps where polygons touch.
+- The 15° can be changed with the `squareTolerance` setting, for instance
+  from the Python console:
+  `QSettings().setValue("Equalyzer/squareTolerance", 10)`.
+
+**The Q shortcut.** At startup Equalyzer only takes Q when nothing else in
+QGIS uses it. If Q is taken, the button has no shortcut and its tooltip says
+so. Either way you can set or change it under *Settings ▸ Keyboard
+Shortcuts*; search for *Square Corners*. Like every single-key shortcut, Q
+does nothing while you type in a text field.
 
 ## Equal parts and equal areas
 
@@ -287,6 +316,7 @@ Stored with QGIS's own settings, under `Equalyzer/`:
 | `bayLength`, `bayWidth` | nominal bay size |
 | `minBayLength`, `minBayWidth` | minimum bay size |
 | `bayOutput` | `collect` or `replace` |
+| `squareTolerance` | how far off square a corner may be and still be squared, in degrees (default 15) |
 | `precision` | precision for concave polygons, 1–5 |
 | `dialogGeometry` | size and position of the dialog |
 | `debug` | log every step, see *Diagnostics* |
@@ -378,5 +408,7 @@ diepte of het om haaks- of langsparkeren gaat, bepaalt het aantal vakken
 met een minimummaat (standaard 4,80 × 2,40 m) en knipt haaks op de strook,
 of langs de schuine kopse kanten als de strook een parallellogram is.
 De vakken nemen alle attributen van de strook over en kunnen de strook in de
-eigen laag vervangen, als één stap die je met Ctrl+Z terugdraait. Werkt in
+eigen laag vervangen, als één stap die je met Ctrl+Z terugdraait. Met de
+knop *Square Corners*, of de toets Q zoals in JOSM, krijgen de geselecteerde
+vlakken eerst rechte hoeken. Werkt in
 RD, in WGS84 en in Web Mercator.

@@ -2,8 +2,8 @@
 name=Equalyzer
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
-description=Split polygons into equal parts, equal areas, or parking bays
-version=2.1.0
+description=Split polygons into equal parts, equal areas, or parking bays; square their corners
+version=2.2.0
 author=Jay (original plugin by Abel Koszeghy)
 email=jri@rvmk.nl
 
@@ -21,7 +21,12 @@ deprecated=False
 category=Vector
 server=False
 
-changelog=2.1.0
+changelog=2.2.0
+  - New fourth button, Square Corners: gives the selected polygons right angles with QGIS's own Orthogonalize, like the Q key in JOSM. Corners within 15 degrees of square are squared, others (such as the slanted ends of a parallelogram strip) are left alone. Only the selection changes, as one undoable step in the edit buffer; the layer is never saved. Layers in degrees or Web Mercator are squared on the ground, not in their coordinates.
+  - Shortcut Q, taken only when nothing else in QGIS uses it; it can be changed under Settings > Keyboard Shortcuts.
+  - Actions are deleted on unload, so a reload leaves no stray shortcut behind.
+  - Tests: 70.
+  2.1.0
   - Perpendicular strips shaped as a parallelogram are divided the way they are painted: every bay is the same parallelogram, with its dividers along the slanted ends. The bays are counted on the distance between dividers, the width a car needs (a 20 m strip with ends 30 degrees from square gives 7 bays of 2.47 m, 5.77 m long). Ends that are slanted but not parallel are cut square to the kerb and flagged in the dialog; parallel bays stay square to the kerb. Angled parking drawn as a parallelogram works the same way.
   - The dialog line for such a strip names the slant, e.g. "7 perpendicular bays of 2.47 x 5.77 m, along the slanted ends (30 deg)".
   - The bay dialog and the engine now share one planning function (parking.plan_strip).

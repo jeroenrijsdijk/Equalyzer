@@ -3,7 +3,7 @@ Self-test for the exact equal-parts splitter.
 
 Run it from the QGIS Python console (Plugins > Python Console):
 
-    exec(open(r'<path to plugin folder>/test_equal_parts.py').read())
+    exec(open(r'<path to plugin folder>/tests/qgis_console_check.py').read())
 
 No layer or project is needed: the test builds its own polygons and measures
 planar areas, so it checks the geometry maths rather than your data.
@@ -17,7 +17,7 @@ try:
     from Equalyzer.equal_parts import split_into_equal_parts
 except ImportError:                      # plugin folder has another name
     import importlib, os, sys
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     split_into_equal_parts = importlib.import_module("equal_parts").split_into_equal_parts
 
 TOLERANCE = 1e-6                         # relative area deviation we accept

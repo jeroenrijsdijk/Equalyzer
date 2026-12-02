@@ -1,0 +1,2 @@
+# Plugin ZIPs kept in the repository are not part of a release built with git archive
+*.zip export-ignore
