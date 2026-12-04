@@ -7,7 +7,7 @@ import math
 import unittest
 
 from shapely import affinity
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 
 import fake_qgis
 
@@ -17,7 +17,7 @@ from equal_parts import split_into_equal_parts  # noqa: E402
 from fake_qgis import Geom, edge_angles  # noqa: E402
 from parking import (  # noqa: E402
     AMBIGUOUS, PARALLEL, PERPENDICULAR, axis_angle_degrees, choose_count,
-    convex_hull, end_slant, min_width_axis, plan_bays, plan_strip, split_rows,
+    convex_hull, end_slant, fan_bays, min_width_axis, plan_bays, plan_strip, split_rows,
     strip_axis,
 )
 
@@ -88,7 +88,7 @@ class Planning(unittest.TestCase):
         self.assertEqual(plan.count, 24)
 
     def test_warnings(self):
-        self.assertTrue(any("curved" in w for w in plan_bays(40.0, 2.4, fit=0.72).warnings))
+        self.assertTrue(any("bounding rectangle" in w for w in plan_bays(40.0, 2.4, fit=0.72).warnings))
         self.assertTrue(any("only one bay" in w for w in plan_bays(5.2, 2.5).warnings))
         self.assertTrue(any("instead of the nominal" in w for w in plan_bays(17.86, 2.4).warnings))
         self.assertEqual(plan_bays(20.0, 2.5).warnings, [])
@@ -308,3 +308,124 @@ class NarrowAndDouble(unittest.TestCase):
     def test_ragged_deep_area_is_not_taken_for_a_double_row(self):
         self.assertFalse(plan_bays(15.3, 8.5, fit=0.65).ok)
         self.assertEqual(plan_bays(15.3, 8.5, fit=0.65, orientation=PERPENDICULAR).rows, 2)
+
+
+def bent(length, depth, bend, n=40, kerb_radius=0.0, rotate=0.0):
+    """A strip `length` long along its middle and `depth` deep that turns
+    `bend` degrees, centred on a bend whose centre is the origin."""
+    th = math.radians(bend)
+    radius = length / th
+    angles = [-th / 2 + th * i / n for i in range(n + 1)]
+    outer = [((radius + depth / 2) * math.sin(t), (radius + depth / 2) * math.cos(t)) for t in angles]
+    inner = [((radius - depth / 2) * math.sin(t), (radius - depth / 2) * math.cos(t))
+             for t in reversed(angles)]
+    shape = Polygon(outer + inner)
+    if kerb_radius:
+        shape = shape.buffer(-kerb_radius, join_style=1).buffer(kerb_radius, join_style=1,
+                                                                 quad_segs=4)
+    return affinity.rotate(shape, rotate, origin=(0, 0))
+
+
+def kinked(first, second, depth, kink):
+    k = math.radians(kink)
+    line = LineString([(0, 0), (first, 0), (first + second * math.cos(k), second * math.sin(k))])
+    return line.buffer(depth / 2, cap_style=2, join_style=2)
+
+
+class CurvedStrips(unittest.TestCase):
+    """A bend used to count in the depth, so curved strips got too few bays."""
+
+    def test_a_bend_no_longer_costs_bays(self):
+        for bend_deg in (5, 17, 40, 60):
+            with self.subTest(bend=bend_deg):
+                strip_plan = plan_strip(Geom(bent(38.0, 4.4, bend_deg, rotate=33)))
+                plan, shape = strip_plan.plan, strip_plan.shape
+                self.assertEqual((plan.orientation, plan.count), (PERPENDICULAR, 15))
+                self.assertAlmostEqual(shape.depth, 4.4, delta=0.02)
+                self.assertAlmostEqual(shape.length, 38.0, delta=0.2)
+                self.assertAlmostEqual(plan.curve, bend_deg, delta=bend_deg * 0.05 + 0.5)
+                self.assertIn("following the curve", plan.describe())
+
+    def bays(self, shape):
+        strip_plan = plan_strip(Geom(shape))
+        return [Polygon(ring) for ring in fan_bays(strip_plan.shape.curve, strip_plan.plan.count)]
+
+    def test_bays_are_equal_and_fill_the_strip(self):
+        shape = bent(38.0, 4.4, 17)
+        bays = self.bays(shape)
+        self.assertEqual(len(bays), 15)
+        for bay in bays:
+            self.assertTrue(bay.is_valid)
+            self.assertAlmostEqual(bay.area, shape.area / 15, places=6)
+        self.assertAlmostEqual(sum(b.area for b in bays), shape.area, places=6)
+
+    def test_dividers_point_at_the_centre_of_the_bend(self):
+        bays = self.bays(bent(38.0, 4.4, 40))
+        for left, right in zip(bays, bays[1:]):
+            (ax, ay), (bx, by) = list(left.intersection(right).coords)[:2]
+            # collinear with the origin: square to the kerb on a circular bend
+            self.assertLess(abs(ax * by - ay * bx) / (math.hypot(ax, ay) * math.hypot(bx, by)), 1e-6)
+
+    def test_kerb_radius_at_the_corners(self):
+        strip_plan = plan_strip(Geom(bent(38.0, 4.4, 17, kerb_radius=0.5)))
+        self.assertIsNotNone(strip_plan.shape.curve)
+        self.assertEqual(strip_plan.plan.count, 15)
+
+    def test_a_kink_is_followed(self):
+        strip_plan = plan_strip(Geom(kinked(20.0, 18.0, 4.4, 30)))
+        self.assertEqual(strip_plan.plan.count, 15)
+        self.assertAlmostEqual(strip_plan.plan.curve, 30.0, delta=0.5)
+
+    def test_parallel_bays_along_a_curve(self):
+        strip_plan = plan_strip(Geom(bent(40.0, 2.1, 30)))
+        self.assertEqual((strip_plan.plan.orientation, strip_plan.plan.count), (PARALLEL, 8))
+
+    def test_tapering_strip_is_measured_between_its_sides(self):
+        shape = Polygon([(0, 0), (20, 0), (20, 6), (0, 4)])
+        strip_plan = plan_strip(Geom(shape))
+        self.assertEqual(strip_plan.plan.count, 8)
+        self.assertIn("measured along its long sides", strip_plan.plan.describe())
+        # the deep end gets narrower bays, so all hold the same area
+        for bay in self.bays(shape):
+            self.assertAlmostEqual(bay.area, shape.area / 8, places=6)
+
+    def test_straight_strips_are_left_as_they_were(self):
+        for shape in (Polygon([(0, 0), (30, 0), (30, 5), (0, 5)]),
+                      Polygon([(0, 0), (30, 0), (30, 5), (0, 5)]).buffer(-0.5, join_style=1)
+                      .buffer(0.5, quad_segs=4),
+                      Polygon([(0, 0), (30, 0), (30.6, 5), (0, 5)])):
+            self.assertIsNone(plan_strip(Geom(shape)).shape.curve)
+
+    def test_what_is_not_a_curve(self):
+        saw = [(x, 0 if i % 2 == 0 else 0.4) for i, x in enumerate(range(0, 31))]
+        corner = [(5 - 5 * math.cos(math.radians(a)), 5 - 5 * math.sin(math.radians(a)))
+                  for a in range(0, 91, 5)]
+        cases = {
+            "zigzag kerb": Polygon(saw + [(30, 5), (0, 5)]),
+            "wedge from 3 to 9 m": Polygon([(0, 0), (22, 0), (22, 9), (0, 3)]),
+            "one wide rounded corner": Polygon(corner + [(16, 0), (16, 5), (0, 5)]),
+            "corner of 50 degrees": kinked(20.0, 18.0, 4.4, 50),
+        }
+        for name, shape in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(plan_strip(Geom(shape)).shape.curve)
+
+    def test_real_rounded_corners_are_not_curves(self):
+        # three BGT areas from Spijkenisse where one side curves at a corner
+        # and the other runs straight: before this was caught they got 1 bay
+        # more or less than they hold
+        import json
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
+                            "bgt_rounded_corners.json")
+        with open(path, encoding="utf-8") as f:
+            features = json.load(f)["features"]
+        for feature in features:
+            ring = feature["geometry"]["coordinates"][0]
+            with self.subTest(feature["properties"]["lokaal_id"]):
+                self.assertIsNone(plan_strip(Geom(Polygon(ring))).shape.curve)
+
+    def test_curved_double_row_is_left_to_the_user(self):
+        plan = plan_strip(Geom(bent(30.0, 9.8, 25))).plan
+        self.assertFalse(plan.ok)
+        self.assertIn("along a curve", plan.warnings[0])

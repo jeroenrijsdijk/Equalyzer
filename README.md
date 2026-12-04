@@ -17,7 +17,7 @@ slanted, the bays follow them.*
 - **Parking bays in one click.** Select one strip or many, or draw a line
   over a single strip. Equalyzer works out whether it holds perpendicular or
   parallel bays and how many, then cuts it across its own axis, following
-  slanted ends where the strip has them.
+  slanted ends and bends where the strip has them.
 - **BGT parking areas (Netherlands).** One click puts the parking areas of
   the Dutch BGT in the map view into your layer, current versions only,
   selected and ready to be divided.
@@ -149,6 +149,34 @@ wide between the dividers.
   same way. Below 4 m of kerb-to-kerb depth the dialog cannot tell it from
   parallel parking; set *Orientation* to perpendicular for those strips.
 
+### Curved strips
+
+![A curved strip divided before and after 2.4.0](docs/curved-strip.png)
+
+The depth of a straight strip is its narrowest width. On a curved strip that
+width includes the bulge of the bend: a strip 38 m long and 4.4 m deep that
+turns 17° measures 5.8 m that way, so its length came out a quarter short
+and it got 12 bays of 3.2 m instead of 15 of 2.53 m.
+
+A strip whose narrowest width is clearly more than its real depth is
+therefore measured along its two long sides:
+
+- The **depth** is the typical distance between the two sides, so neither
+  the bend nor a kerb radius at a corner counts in it; the **length** is
+  the area divided by that depth, as for a straight strip.
+- The **dividers** each join the two sides at the same fraction of their
+  length. On a bend they point at the centre of the bend, so every bay is
+  square to the kerb where it stands; the fractions are chosen so that all
+  bays have the same area.
+- A kink of up to about 45° is followed the same way, and so is a straight
+  strip that gets deeper towards one end.
+
+The plan says so: `38.0 x 4.4 m -> 15 perpendicular bays of 2.53 x 4.40 m,
+following the curve (17°)`. Straight strips, also with rounded corners or
+ends that are a few degrees off square, are measured and cut as before.
+What looks like a curve but is not, such as a zigzag outline, a wedge, or a
+rounded corner on one side only, is left to the straight measurement.
+
 ### The dialog
 
 | Field | Default | Meaning |
@@ -169,6 +197,7 @@ ends (30°)`, and flags:
   which no number of bays respects the minimum;
 - a depth that fits no row of bays, with the depths that would;
 - slanted ends that are not parallel;
+- a curved double row, which is left to you;
 - a strip that fills less than 90 % of its bounding rectangle (or, with
   slanted ends that are followed, of its bounding parallelogram), which
   means a curve or a ragged outline.
@@ -373,9 +402,12 @@ Stored with QGIS's own settings, under `Equalyzer/`:
 
 - Angled parking in a strip that is not a parallelogram, for instance with
   square ends, is not recognised: it is cut square to the kerb every 2.5 m.
-- A curved strip has no straight axis. The dialog warns about strips that
-  fill less than 90 % of their bounding rectangle; split a curved strip
-  into straight pieces first.
+- A strip is followed round a bend or a kink of up to about 45° at one
+  point; a sharper corner (an L-shaped strip) is not, so split it at the
+  corner. Two rows nose to nose along a curve are not divided
+  automatically either: split them along the middle first.
+- A short curved strip, less than about three times as long as it is deep,
+  is measured straight. The bend hardly matters there.
 - The metric work frame uses UTM, which is undefined beyond 84° north or
   south; there the layer's own coordinates are used.
 
@@ -460,7 +492,9 @@ parkeerstroken in losse parkeervakken. Selecteer een strook of trek er een
 lijn overheen, druk op *Split into Parking Bays*: de plugin ziet aan de
 diepte of het om haaks- of langsparkeren gaat, bepaalt het aantal vakken
 met een minimummaat (standaard 4,80 × 2,40 m) en knipt haaks op de strook,
-of langs de schuine kopse kanten als de strook een parallellogram is.
+of langs de schuine kopse kanten als de strook een parallellogram is. Een
+strook met een bocht wordt langs de bocht gemeten en als een waaier
+geknipt, met elke scheidingslijn haaks op de stoeprand.
 De vakken nemen alle attributen van de strook over en kunnen de strook in de
 eigen laag vervangen, als één stap die je met Ctrl+Z terugdraait. Met de
 knop *Square Corners*, of de toets Q zoals in JOSM, krijgen de geselecteerde

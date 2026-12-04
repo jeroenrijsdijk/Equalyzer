@@ -481,6 +481,61 @@ class DoubleRows(unittest.TestCase):
         self.assertEqual(len(engine.compute_parts_by_feature()[0][1]), 10)
 
 
+
+def curved_strip(length=38.0, depth=4.4, bend=17.0, n=40):
+    """Ground-metre strip bending `bend` degrees around a centre at (500, 300)."""
+    from shapely import affinity
+    from shapely.geometry import Polygon
+    th = math.radians(bend)
+    radius = length / th
+    angles = [-th / 2 + th * i / n for i in range(n + 1)]
+    outer = [((radius + depth / 2) * math.sin(t), (radius + depth / 2) * math.cos(t)) for t in angles]
+    inner = [((radius - depth / 2) * math.sin(t), (radius - depth / 2) * math.cos(t))
+             for t in reversed(angles)]
+    return fake_qgis.Geom(affinity.translate(Polygon(outer + inner), 500, 300))
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 or PyQt5 is needed to import polygon_splitter.py")
+class CurvedStripsInTheEngine(unittest.TestCase):
+    """Curved strips are cut like a fan, in whatever CRS the layer has."""
+
+    def setUp(self):
+        QgsProject.ellipsoid_setting = "NONE"
+
+    def check(self, parts, ground):
+        self.assertEqual(len(parts), 15)
+        for part in parts:
+            self.assertAlmostEqual(part.area(), ground.area() / 15, delta=1e-3)
+        for left, right in zip(parts, parts[1:]):
+            (ax, ay), (bx, by) = list(left.g.intersection(right.g).coords)[:2]
+            ax, ay, bx, by = ax - 500, ay - 300, bx - 500, by - 300
+            self.assertLess(abs(ax * by - ay * bx) / (math.hypot(ax, ay) * math.hypot(bx, by)), 1e-4)
+
+    def test_curved_strip_in_rd(self):
+        ground = curved_strip()
+        engine = engine_for("bays", [Feature(1, ground)], 0)
+        self.check(engine.compute_parts_by_feature()[0][1], ground)
+        self.assertIn("following the curve (17°)", engine.bay_plans[1].describe())
+
+    def test_curved_strip_in_degrees(self):
+        ground = curved_strip()
+        layer = Layer("EPSG:4326")
+        engine = engine_for("bays", [Feature(1, in_crs(ground, "EPSG:4326"))], 0, layer=layer)
+        parts = [to_ground(p, "EPSG:4326") for p in engine.compute_parts_by_feature()[0][1]]
+        self.check(parts, ground)
+
+    def test_straight_cuts_when_the_fan_does_not_work_out(self):
+        saved = plugin.fan_cut
+        plugin.fan_cut = lambda shape, count: None
+        try:
+            engine = engine_for("bays", [Feature(1, curved_strip())], 0)
+            parts = engine.compute_parts_by_feature()[0][1]
+        finally:
+            plugin.fan_cut = saved
+        self.assertEqual(len(parts), 15)          # the honest count, cut straight
+        self.assertTrue(any("cut straight" in m for m in engine.fallback_messages))
+
+
 class BgtIface(FakeIface if HAVE_QT else object):
     """FakeIface with a map canvas showing `view` (xmin, ymin, xmax, ymax)."""
 
