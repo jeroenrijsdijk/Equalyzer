@@ -3,11 +3,11 @@ name=Equalyzer
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
 description=Split polygons into equal parts, equal areas, or parking bays; square their corners; fetch Dutch BGT parking areas
-version=2.3.0
+version=2.4.0
 author=Jay (original plugin by Abel Koszeghy)
 email=jri@rvmk.nl
 
-about=Splits polygons three ways. Equal parts: draw a direction line and get N parts of exactly equal area, cut parallel to the line. Equal areas: the same with a target area per part. Parking bays: select a strip (or draw a line over it), and it is cut into 2.5 x 5 m bays, the orientation and count inferred from the strip's own size, with every attribute of the strip copied to the bays and the option to replace the strip in its layer; narrow kerb strips and double rows nose to nose are recognised. Square Corners (key Q) gives selected polygons right angles. In the Netherlands, Fetch BGT Parking Areas puts the BGT parking areas of the map view into your layer, ready to be divided. Works in QGIS 3 and QGIS 4, and in geographic as well as projected CRSs.
+about=Splits polygons three ways. Equal parts: draw a direction line and get N parts of exactly equal area, cut parallel to the line. Equal areas: the same with a target area per part. Parking bays: select a strip (or draw a line over it), and it is cut into 2.5 x 5 m bays, the orientation and count inferred from the strip's own size, with every attribute of the strip copied to the bays and the option to replace the strip in its layer; narrow kerb strips, double rows nose to nose and curved strips are recognised. Square Corners (key Q) gives selected polygons right angles. In the Netherlands, Fetch BGT Parking Areas puts the BGT parking areas of the map view into your layer, ready to be divided. Works in QGIS 3 and QGIS 4, and in geographic as well as projected CRSs.
 
 homepage=https://github.com/jeroenrijsdijk/Equalyzer
 tracker=https://github.com/jeroenrijsdijk/Equalyzer/issues
@@ -21,7 +21,13 @@ deprecated=False
 category=Vector
 server=False
 
-changelog=2.3.0
+changelog=2.4.0
+  - Parking bays: curved strips. The narrowest width of a curved strip includes the bulge of its bend, so a strip 38 m long and 4.4 m deep with a 17 degree bend measured 5.8 m deep and got 12 bays of 3.2 m instead of 15. A strip whose narrowest width is clearly more than its real depth is now measured along its two long sides: depth is the typical gap between them, length is area / depth.
+  - Parking bays: such strips are cut like a fan. Each divider joins the two long sides at the same fraction of their length, so on a bend every bay is square to the kerb; the fractions are chosen for equal areas. Kinks up to about 45 degrees and strips that deepen towards one end are handled the same way.
+  - Straight strips, also with rounded corners or ends a few degrees off square, are measured and cut as before; on 102 real BGT areas nothing changed. Zigzag outlines, wedges and rounded corners on one side only are not taken for curves. A curved double row is left to the user.
+  - If a curved strip cannot be cut like a fan, it is cut straight with the right number of bays and the dialog says so.
+  - Tests: 121.
+  2.3.0
   - New fifth button, Fetch BGT Parking Areas (Netherlands): puts the BGT parking areas (wegdeel, functie parkeervlak) of the map view from PDOK into the active layer, selected and ready to be divided. Current versions only, in RD New, with redundant points dropped (1 cm), transformed to the layer CRS when needed. Text fields named like a BGT property are filled in; areas whose lokaal_id is already in the layer are skipped. One undoable step; the layer is never saved. Fetched in 400 m tiles; heavy tiles are retried in quarters.
   - Parking bays: strips from 1.7 m deep are taken for parallel parking, as the BGT draws them from about 1.8 m.
   - Parking bays: a clean block about twice a bay length deep (8 to 12 m) is two rows nose to nose; it is halved along the kerb and each row gets its own bays.

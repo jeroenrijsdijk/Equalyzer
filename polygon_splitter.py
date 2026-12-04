@@ -61,7 +61,7 @@ from qgis.utils import iface
 from . import bgt
 from .equal_parts import split_into_equal_parts
 from .parking import (
-    plan_strip, split_rows, axis_angle_degrees,
+    plan_strip, split_rows, fan_cut, axis_angle_degrees,
     DEFAULT_BAY_LENGTH, DEFAULT_BAY_WIDTH,
     DEFAULT_MIN_BAY_LENGTH, DEFAULT_MIN_BAY_WIDTH,
     PARALLEL, PERPENDICULAR,
@@ -1659,6 +1659,16 @@ class _SplitEngine:
                     parts_by_feature.append((feature, parts))
                 continue
 
+            if self.mode == "bays" and plan is not None and plan.ok and plan.curve is not None:
+                parts = self._split_along_curve(feature, plan)
+                if parts:
+                    parts_by_feature.append((feature, parts))
+                    continue
+                self._record_fallback(
+                    f"Feature {fid}: could not be cut along its curve, so it was cut "
+                    f"straight; check the bays at the ends."
+                )
+
             if self.mode == "area":
                 target_area = self._input_area_to_da_units(self.target_value)
                 if target_area <= 0:
@@ -1696,7 +1706,10 @@ class _SplitEngine:
         else:
             parts = self._split_geom_connected_area(geom, target_area, sweep_from_low)
         dbg(f"  fid={fid}: splitter returned {len(parts or [])} part(s)")
+        return self._tidy_parts(fid, parts)
 
+    def _tidy_parts(self, fid, parts):
+        """Clean the parts, take multiparts apart and drop numerical dust."""
         parts = [self._clean_geometry(p) for p in parts if p is not None and not p.isEmpty()]
         dbg(f"  fid={fid}: {len(parts)} part(s) after cleaning")
         parts = self._decompose_multiparts(parts)
@@ -1707,6 +1720,26 @@ class _SplitEngine:
             f"(> {self._tiny_area():.6g}); "
             f"areas={[round(a, 6) for a in areas[:10]]}")
         return parts
+
+    def _split_along_curve(self, feature, plan):
+        """Bays of a curved strip, dividers square to the kerb all along it.
+
+        The strip was measured along its two long sides (parking.fan_bays);
+        the bays are cut in the frame it was measured in and brought back to
+        the layer. Returns [] when that does not work out, so the caller can
+        cut straight instead.
+        """
+        fid = feature.id()
+        strip = self._last_strip
+        try:
+            bays = fan_cut(strip.shape if strip is not None else None, plan.count)
+        except Exception as e:
+            dbg(f"  fid={fid}: fan_cut raised {e!r}")
+            bays = None
+        if not bays:
+            return []
+        dbg(f"  fid={fid}: cut along the curve into {len(bays)} bay(s)")
+        return self._tidy_parts(fid, [to_work_crs(bay, self.from_work) for bay in bays])
 
     def _split_double_row(self, feature, geom):
         """Bays of a double row: halve it along the kerb, then plan each half.

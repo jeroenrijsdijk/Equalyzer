@@ -26,6 +26,17 @@ kerb, and the bay width that has to fit a car is measured square to the cuts.
 Ends that are slanted but not parallel cannot all be followed; such a strip is
 cut square to the kerb and the dialog says so.
 
+Curved strips
+-------------
+The narrowest width of a curved strip includes its bulge: a strip 4.4 m deep
+with a 17 degree bend over 38 m measures 5.8 m that way, so its length comes
+out a quarter short and its bays a quarter too wide. Such a strip is measured
+along its two long sides instead (length = their mean, depth = area / length)
+and cut like a fan: every divider joins the points at the same fraction of
+both sides, which on a bend is square to the kerb, with the fractions chosen
+so all bays have the same area. The same holds for a straight strip whose
+long sides are not parallel. See strip_sides() and fan_bays().
+
 plan_bays() and end_slant() are pure arithmetic and are unit-tested;
 measure_strip() and plan_strip() are the parts that need QGIS.
 """
@@ -66,7 +77,7 @@ class BayPlan:
     """What to do with one strip, and what looks wrong about it."""
 
     __slots__ = ("orientation", "spacing", "count", "actual", "length",
-                 "depth", "fit", "warnings", "slant", "bay_depth", "rows")
+                 "depth", "fit", "warnings", "slant", "bay_depth", "rows", "curve")
 
     def __init__(self, orientation, spacing, count, actual, length, depth, fit, warnings):
         self.orientation = orientation
@@ -80,6 +91,7 @@ class BayPlan:
         self.slant = 0.0            # degrees the cuts lean away from square to the kerb
         self.bay_depth = depth      # length of a bay along its cuts
         self.rows = 1               # 2 for a double row, nose to nose
+        self.curve = None           # degrees of bend when cut along a curve
 
     @property
     def ok(self):
@@ -98,6 +110,9 @@ class BayPlan:
                 f"{kind} bays of {self.actual:.2f} x {self.bay_depth:.2f} {unit}")
         if self.slant:
             text += f", along the slanted ends ({abs(self.slant):.0f}°)"
+        if self.curve is not None:
+            text += (f", following the curve ({self.curve:.0f}°)" if self.curve >= _MIN_BEND
+                     else ", measured along its long sides")
         return text
 
 
@@ -235,8 +250,8 @@ def plan_bays(length, depth, bay_length=DEFAULT_BAY_LENGTH,
     if fit is not None and fit < _FIT_WARNING:
         warnings.append(
             f"Strip fills only {fit * 100.0:.0f}% of its bounding rectangle: slanted "
-            f"ends, a curve or a ragged outline. Check the bays at the ends; a "
-            f"curved strip is best split into straight pieces first."
+            f"ends, a sharp corner or a ragged outline. Check the bays at the ends; "
+            f"a strip with a sharp corner is best split at the corner first."
         )
 
     plan = BayPlan(chosen, spacing, count * rows, actual, length, depth, fit, warnings)
@@ -372,6 +387,302 @@ def end_slant(hull, along, across, depth):
 
 
 # ---------------------------------------------------------------------------
+# Curved strips: two long sides instead of one straight axis
+# ---------------------------------------------------------------------------
+
+_SIDE_ANGLE = 45.0      # degrees from the strip's chord; steeper edges belong to an end
+_SIDE_SHARE = 0.85      # the two long sides carry at least this much of all kerb-like edges
+_WIGGLE = 30.0          # degrees a side may turn back and forth on top of its bend
+_INFLATED = 0.92        # the axis depth is inflated when the true depth is below this share
+_SHARP_TURN = 45.0      # degrees within half a depth: a corner, not a curve
+_MIN_BEND = 3.0         # degrees; a strip bending less is called straight
+
+
+class Curve:
+    """The two long sides of a strip and the ends that join them.
+
+    side_a and side_b run from the strip's first end to its last; start_end
+    leads from side_b's first point to side_a's first, finish_end from
+    side_a's last point to side_b's last. Together they are the outline.
+    """
+
+    __slots__ = ("side_a", "side_b", "start_end", "finish_end", "length", "depth", "bend")
+
+    def __init__(self, side_a, side_b, start_end, finish_end, length, depth, bend):
+        self.side_a, self.side_b = side_a, side_b
+        self.start_end, self.finish_end = start_end, finish_end
+        self.length = length          # mean length of the two sides
+        self.depth = depth            # area / length
+        self.bend = bend              # degrees the strip turns from end to end
+
+
+def _length(points):
+    return sum(math.dist(points[i], points[i + 1]) for i in range(len(points) - 1))
+
+
+def _turning(points):
+    """(net, total) turning along a polyline in degrees; net is signed."""
+    net = total = 0.0
+    for i in range(1, len(points) - 1):
+        (ax, ay), (bx, by), (cx, cy) = points[i - 1], points[i], points[i + 1]
+        turn = math.degrees(math.atan2((bx - ax) * (cy - by) - (by - ay) * (cx - bx),
+                                       (bx - ax) * (cx - bx) + (by - ay) * (cy - by)))
+        net += turn
+        total += abs(turn)
+    return net, total
+
+
+def _sharpest_turn(points, window):
+    """Most turning (absolute, degrees) within `window` of length along a polyline."""
+    turns, walked = [], 0.0
+    for i in range(1, len(points) - 1):
+        walked += math.dist(points[i - 1], points[i])
+        (ax, ay), (bx, by), (cx, cy) = points[i - 1], points[i], points[i + 1]
+        turns.append((walked, abs(math.degrees(math.atan2(
+            (bx - ax) * (cy - by) - (by - ay) * (cx - bx),
+            (bx - ax) * (cx - bx) + (by - ay) * (cy - by))))))
+    sharpest, first = 0.0, 0
+    for last in range(len(turns)):
+        while turns[last][0] - turns[first][0] > window:
+            first += 1
+        sharpest = max(sharpest, sum(t for _, t in turns[first:last + 1]))
+    return sharpest
+
+
+def _bend_at(points, i):
+    """Turning in degrees at interior vertex i of a polyline."""
+    (ax, ay), (bx, by), (cx, cy) = points[i - 1], points[i], points[i + 1]
+    return abs(math.degrees(math.atan2((bx - ax) * (cy - by) - (by - ay) * (cx - bx),
+                                       (bx - ax) * (cx - bx) + (by - ay) * (cy - by))))
+
+
+def _trim_corners(curve_parts, reach):
+    """Move rounded corners from the ends of the sides into the end chains.
+
+    A kerb radius at a corner is a few short edges turning hard; part of it
+    lies within 45 degrees of the chord and so lands in a side. Such edges
+    (shorter than `reach`, turning 10 degrees or more) are handed to the end.
+    """
+    side_a, side_b, start_end, finish_end = curve_parts
+
+    def sharp(points, i, j):
+        # vertex j of the side, reached over the edge from vertex i
+        return (len(points) >= 3 and math.dist(points[i], points[j]) < reach
+                and _bend_at(points, j) >= 10.0)
+
+    while sharp(side_a, 0, 1):
+        side_a.pop(0)
+        start_end.append(side_a[0])
+    while sharp(side_b, 0, 1):
+        side_b.pop(0)
+        start_end.insert(0, side_b[0])
+    while sharp(side_a, -1, -2):
+        side_a.pop()
+        finish_end.insert(0, side_a[-1])
+    while sharp(side_b, -1, -2):
+        side_b.pop()
+        finish_end.append(side_b[-1])
+
+
+def _distance_to(point, line):
+    px, py = point
+    best = math.inf
+    for (ax, ay), (bx, by) in zip(line, line[1:]):
+        dx, dy = bx - ax, by - ay
+        span = dx * dx + dy * dy
+        f = 0.0 if span <= 0.0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / span))
+        best = min(best, math.hypot(px - ax - f * dx, py - ay - f * dy))
+    return best
+
+
+def _typical_gap(side_a, side_b, samples=41):
+    """Median distance between two polylines, sampled along both."""
+    gaps = []
+    for here, there in ((side_a, side_b), (side_b, side_a)):
+        walked = _walk(here)
+        for k in range(samples):
+            gaps.append(_distance_to(_point_at(here, walked, walked[-1] * k / (samples - 1)), there))
+    gaps.sort()
+    return gaps[len(gaps) // 2]
+
+
+def _shoelace(points):
+    return abs(sum(points[i][0] * points[i + 1][1] - points[i + 1][0] * points[i][1]
+                   for i in range(len(points) - 1))) / 2.0
+
+
+def strip_sides(ring, along, area):
+    """A Curve for a strip outline, or None if it does not read as a strip.
+
+    ring    the outline as (x, y) tuples, closed or not
+    along   unit vector of the strip's chord (its long axis)
+    area    the strip's area
+
+    Edges within 45 degrees of the chord are kerb-like; the two longest runs
+    of them are the long sides, and whatever lies between them the ends.
+    None when the kerb-like edges do not form two clear sides of comparable
+    length, when an end is long, or when a side zigzags: a ragged outline
+    is not a curve, and is better left to the straight measurement.
+    """
+    points = [ring[0]]
+    for point in ring[1:]:
+        if math.dist(point, points[-1]) > 1e-9:
+            points.append(point)
+    if len(points) > 1 and math.dist(points[0], points[-1]) <= 1e-9:
+        points.pop()
+    n = len(points)
+    if n < 4 or area <= 0.0:
+        return None
+
+    limit = math.cos(math.radians(_SIDE_ANGLE))
+    kerb = []
+    for i in range(n):
+        (ax, ay), (bx, by) = points[i], points[(i + 1) % n]
+        size = math.hypot(bx - ax, by - ay)
+        kerb.append(abs((bx - ax) * along[0] + (by - ay) * along[1]) / size >= limit)
+    if all(kerb) or not any(kerb):
+        return None
+
+    # cyclic runs of kerb-like edges, as (first edge, edge count)
+    first = next(i for i in range(n) if kerb[i] and not kerb[i - 1])
+    runs, i = [], first
+    while True:
+        if kerb[i % n]:
+            start, count = i % n, 0
+            while kerb[(start + count) % n] and count < n:
+                count += 1
+            runs.append((start, count))
+            i += count
+        else:
+            i += 1
+        if i >= first + n:
+            break
+
+    def chain(start, edges):
+        return [points[(start + k) % n] for k in range(edges + 1)]
+
+    sides = sorted(((_length(chain(s, c)), s, c) for s, c in runs), reverse=True)
+    if len(sides) < 2:
+        return None
+    (len_a, start_a, count_a), (len_b, start_b, count_b) = sides[0], sides[1]
+    if len_a + len_b < _SIDE_SHARE * sum(item[0] for item in sides):
+        return None
+    if min(len_a, len_b) < 0.5 * max(len_a, len_b):
+        return None
+
+    # ring order: side A, finish end, side B, start end
+    side_a = chain(start_a, count_a)
+    side_b = chain(start_b, count_b)
+    finish_end = chain((start_a + count_a) % n, (start_b - start_a - count_a) % n)
+    start_end = chain((start_b + count_b) % n, (start_a - start_b - count_b) % n)
+    side_b.reverse()                               # now also from first end to last
+
+    _trim_corners((side_a, side_b, start_end, finish_end), area / (len_a + len_b))
+    if len(side_a) < 2 or len(side_b) < 2:
+        return None
+    # Depth is the typical gap between the sides, so neither a bend nor a
+    # rounded corner counts in it; the length then follows from the area,
+    # as for a straight strip.
+    depth = _typical_gap(side_a, side_b)
+    if depth <= 0.0:
+        return None
+    length = area / depth
+    if max(_length(start_end), _length(finish_end)) > max(0.5 * length, 2.0 * depth):
+        return None
+    for end in (start_end, finish_end):
+        # the gap between the sides at each end is about the depth: a wedge
+        # running from 3 to 9 m is no strip of 6 m
+        if not 0.6 * depth <= math.dist(end[0], end[-1]) <= 1.6 * depth:
+            return None
+    net_a, total_a = _turning(side_a)
+    net_b, total_b = _turning(side_b)
+    if total_a - abs(net_a) > _WIGGLE or total_b - abs(net_b) > _WIGGLE:
+        return None                                # a zigzag, not a curve
+    if abs(net_a - net_b) > max(8.0, 0.25 * max(abs(net_a), abs(net_b))):
+        return None                                # one side bends, the other not:
+                                                   # a rounded corner, not a curve
+    if max(_sharpest_turn(side_a, depth / 2.0), _sharpest_turn(side_b, depth / 2.0)) > _SHARP_TURN:
+        return None                                # a corner inside a side
+    return Curve(side_a, side_b, start_end, finish_end, length, depth,
+                 abs(net_a + net_b) / 2.0)
+
+
+def _walk(points):
+    """Cumulative lengths along a polyline."""
+    walked = [0.0]
+    for i in range(len(points) - 1):
+        walked.append(walked[-1] + math.dist(points[i], points[i + 1]))
+    return walked
+
+
+def _point_at(points, walked, s):
+    s = min(max(s, 0.0), walked[-1])
+    for i in range(len(points) - 1):
+        if walked[i + 1] >= s:
+            span = walked[i + 1] - walked[i]
+            f = 0.0 if span <= 0.0 else (s - walked[i]) / span
+            (ax, ay), (bx, by) = points[i], points[i + 1]
+            return (ax + (bx - ax) * f, ay + (by - ay) * f)
+    return points[-1]
+
+
+def _piece(points, walked, s0, s1):
+    """The polyline between lengths s0 and s1 (s0 <= s1), ends interpolated."""
+    out = [_point_at(points, walked, s0)]
+    out.extend(points[i] for i in range(len(points)) if s0 < walked[i] < s1)
+    out.append(_point_at(points, walked, s1))
+    return out
+
+
+def fan_bays(curve, count):
+    """Outlines of `count` bays of equal area, cut across the curve.
+
+    Divider i joins side A and side B at the same fraction t_i of their
+    lengths; on a bend these lines point at the centre of the bend, so every
+    bay is square to the kerb, and on a straight strip they are plain
+    perpendicular cuts. Each t_i is found by bisection so that the strip up
+    to it holds i/count of the area. Returns closed (x, y) rings.
+    """
+    a, b = curve.side_a, curve.side_b
+    wa, wb = _walk(a), _walk(b)
+    head = list(curve.start_end)                   # side B's first point to side A's
+    outline = head[:-1] + a[:-1] + curve.finish_end[:-1] + b[::-1]
+    total = _shoelace(outline + [outline[0]])
+    if count < 1 or total <= 0.0:
+        return None
+
+    def area_up_to(t):
+        ring = head[:-1] + _piece(a, wa, 0.0, t * wa[-1]) + \
+            _piece(b, wb, 0.0, t * wb[-1])[::-1]
+        return _shoelace(ring + [ring[0]])
+
+    cuts = [0.0]
+    for i in range(1, count):
+        target, low, high = total * i / count, cuts[-1], 1.0
+        for _ in range(60):
+            mid = (low + high) / 2.0
+            if area_up_to(mid) < target:
+                low = mid
+            else:
+                high = mid
+        cuts.append((low + high) / 2.0)
+    cuts.append(1.0)
+
+    bays = []
+    for i in range(count):
+        t0, t1 = cuts[i], cuts[i + 1]
+        ring = _piece(a, wa, t0 * wa[-1], t1 * wa[-1])
+        if i == count - 1:
+            ring += curve.finish_end[1:-1]
+        ring += _piece(b, wb, t0 * wb[-1], t1 * wb[-1])[::-1]
+        if i == 0:
+            ring += head[:-1]
+        ring.append(ring[0])
+        bays.append(ring)
+    return bays
+
+
+# ---------------------------------------------------------------------------
 # QGIS-facing part
 # ---------------------------------------------------------------------------
 
@@ -382,7 +693,7 @@ class StripShape:
     """A measured strip: its size, and the directions it can be cut in."""
 
     __slots__ = ("square_cut_points", "end_cut_points", "length", "depth",
-                 "fit", "end_fit", "slant", "ends_note")
+                 "fit", "end_fit", "slant", "ends_note", "curve")
 
     def __init__(self, square_cut_points, length, depth, fit,
                  end_cut_points=None, end_fit=None, slant=0.0, ends_note=None):
@@ -394,6 +705,7 @@ class StripShape:
         self.end_fit = end_fit        # area / bounding parallelogram, for slanted ends
         self.slant = slant            # degrees the ends lean away from square
         self.ends_note = ends_note    # why slanted ends could not be followed
+        self.curve = None             # Curve, when measured along two long sides
 
 
 def measure_strip(geom, measure=None):
@@ -464,7 +776,32 @@ def measure_strip(geom, measure=None):
         spread = [x * nx + y * ny for x, y in hull]
         if area_units > 0.0:
             shape.end_fit = area_units / ((max(spread) - min(spread)) * reach)
+    elif fit is not None and fit < 0.95:
+        _measure_along_sides(shape, geom, along, area_units, depth_units)
     return shape
+
+
+def _measure_along_sides(shape, geom, along, area_units, depth_units):
+    """Measure a curved or tapering strip along its long sides, in place.
+
+    Only when that gives a clearly smaller depth than the straight axis did:
+    then the axis depth contained a bend (or the deep end of a taper), and
+    length and depth from the sides are the honest ones.
+    """
+    try:
+        rings = geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]
+    except Exception:
+        return
+    if len(rings) != 1 or not rings[0]:
+        return
+    ring = [(p.x(), p.y()) for p in rings[0][0]]
+    curve = strip_sides(ring, along, area_units)
+    if curve is None or curve.depth >= _INFLATED * depth_units:
+        return
+    scale = shape.depth / depth_units              # metres per map unit
+    shape.curve = curve
+    shape.length = curve.length * scale
+    shape.depth = curve.depth * scale
 
 
 class StripPlan:
@@ -491,6 +828,16 @@ def plan_strip(geom, measure=None, **settings):
     shape = measure_strip(geom, measure)
     if shape is None:
         return None
+
+    if shape.curve is not None:
+        plan = plan_bays(shape.length, shape.depth, **settings)
+        if plan.rows == 2:
+            plan = BayPlan(AMBIGUOUS, None, 0, 0.0, shape.length, shape.depth, shape.fit, [
+                f"Curved block {shape.depth:.2f} m deep: two rows nose to nose along a "
+                f"curve are not divided automatically; split it along the middle first."])
+        elif plan.ok:
+            plan.curve = shape.curve.bend
+        return StripPlan(shape, plan, shape.square_cut_points)
 
     double_fit = max(f for f in (shape.fit, shape.end_fit, 0.0) if f is not None)
     plan = plan_bays(shape.length, shape.depth, fit=shape.fit, double_fit=double_fit,
@@ -546,6 +893,30 @@ def split_rows(geom, shape):
 
     halves = [half(-1.0), half(1.0)]
     return halves if all(h is not None for h in halves) else None
+
+
+def fan_cut(shape, count):
+    """QgsGeometry bays of a curved strip (see fan_bays), or None.
+
+    None when the outlines do not come out as `count` valid polygons, so the
+    caller can fall back to straight cuts.
+    """
+    if shape is None or shape.curve is None:
+        return None
+    rings = fan_bays(shape.curve, count)
+    if not rings or len(rings) != count:
+        return None
+    bays = []
+    for ring in rings:
+        bay = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in ring]])
+        try:
+            valid = bay.isGeosValid()
+        except Exception:
+            valid = True
+        if bay.isEmpty() or not valid or bay.area() <= 0.0:
+            return None
+        bays.append(bay)
+    return bays
 
 
 def strip_axis(geom, measure=None):
