@@ -2,26 +2,32 @@
 name=Equalyzer
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
-description=Split polygons into equal parts, equal areas, or parking bays; square their corners
-version=2.2.0
+description=Split polygons into equal parts, equal areas, or parking bays; square their corners; fetch Dutch BGT parking areas
+version=2.3.0
 author=Jay (original plugin by Abel Koszeghy)
 email=jri@rvmk.nl
 
-about=Splits polygons three ways. Equal parts: draw a direction line and get N parts of exactly equal area, cut parallel to the line. Equal areas: the same with a target area per part. Parking bays: select a strip (or draw a line over it), and it is cut into 2.5 x 5 m bays, the orientation and count inferred from the strip's own size, with every attribute of the strip copied to the bays and the option to replace the strip in its layer. Works in QGIS 3 and QGIS 4, and in geographic as well as projected CRSs.
+about=Splits polygons three ways. Equal parts: draw a direction line and get N parts of exactly equal area, cut parallel to the line. Equal areas: the same with a target area per part. Parking bays: select a strip (or draw a line over it), and it is cut into 2.5 x 5 m bays, the orientation and count inferred from the strip's own size, with every attribute of the strip copied to the bays and the option to replace the strip in its layer; narrow kerb strips and double rows nose to nose are recognised. Square Corners (key Q) gives selected polygons right angles. In the Netherlands, Fetch BGT Parking Areas puts the BGT parking areas of the map view into your layer, ready to be divided. Works in QGIS 3 and QGIS 4, and in geographic as well as projected CRSs.
 
 homepage=https://github.com/jeroenrijsdijk/Equalyzer
 tracker=https://github.com/jeroenrijsdijk/Equalyzer/issues
 repository=https://github.com/jeroenrijsdijk/Equalyzer
 
 hasProcessingProvider=no
-tags=vector,polygon,split,divide,equal area,parking
+tags=vector,polygon,split,divide,equal area,parking,bgt,pdok,netherlands
 icon=icon_area.png
 experimental=False
 deprecated=False
 category=Vector
 server=False
 
-changelog=2.2.0
+changelog=2.3.0
+  - New fifth button, Fetch BGT Parking Areas (Netherlands): puts the BGT parking areas (wegdeel, functie parkeervlak) of the map view from PDOK into the active layer, selected and ready to be divided. Current versions only, in RD New, with redundant points dropped (1 cm), transformed to the layer CRS when needed. Text fields named like a BGT property are filled in; areas whose lokaal_id is already in the layer are skipped. One undoable step; the layer is never saved. Fetched in 400 m tiles; heavy tiles are retried in quarters.
+  - Parking bays: strips from 1.7 m deep are taken for parallel parking, as the BGT draws them from about 1.8 m.
+  - Parking bays: a clean block about twice a bay length deep (8 to 12 m) is two rows nose to nose; it is halved along the kerb and each row gets its own bays.
+  - Parking bays: the message for a depth that fits nothing now says which way it misses.
+  - Tests: 107, including real BGT parking areas from Spijkenisse.
+  2.2.0
   - New fourth button, Square Corners: gives the selected polygons right angles with QGIS's own Orthogonalize, like the Q key in JOSM. Corners within 15 degrees of square are squared, others (such as the slanted ends of a parallelogram strip) are left alone. Only the selection changes, as one undoable step in the edit buffer; the layer is never saved. Layers in degrees or Web Mercator are squared on the ground, not in their coordinates.
   - Shortcut Q, taken only when nothing else in QGIS uses it; it can be changed under Settings > Keyboard Shortcuts.
   - Actions are deleted on unload, so a reload leaves no stray shortcut behind.

@@ -71,6 +71,11 @@ class Geom:
         return Geom(box(*rect.b))
 
     @staticmethod
+    def fromPolygonXY(rings):
+        coords = [[(p.x(), p.y()) for p in ring] for ring in rings]
+        return Geom(Polygon(coords[0], coords[1:]))
+
+    @staticmethod
     def unaryUnion(geoms):
         return Geom(unary_union([g.g for g in geoms]))
 
@@ -112,6 +117,9 @@ class Geom:
 
     def intersection(self, other):
         return Geom(self.g.intersection(other.g))
+
+    def simplify(self, tolerance):
+        return Geom(self.g.simplify(tolerance, preserve_topology=True))
 
 
 class WkbTypes:

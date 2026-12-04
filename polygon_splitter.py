@@ -11,22 +11,23 @@ Layout of this file
   SplitPreviewDialog    equal-parts and equal-area modes
   BayPlanDialog         parking-bay mode
   _SplitEngine          the splitting itself
-  PolygonSplitter       the plugin: toolbar actions, the apply path and
-                        squaring the corners of selected polygons
+  PolygonSplitter       the plugin: toolbar actions, the apply path,
+                        squaring the corners of selected polygons and
+                        putting fetched BGT parking areas into a layer
 
-The exact equal-parts slicer lives in equal_parts.py and the parking-bay
-planning in parking.py; both have pure-Python cores that are tested without
-QGIS (see tests/).
+The exact equal-parts slicer lives in equal_parts.py, the parking-bay
+planning in parking.py and the BGT download in bgt.py; all three have
+pure-Python cores that are tested without QGIS (see tests/).
 
 Originally written by Abel Koszeghy (MIT). See metadata.txt for the changelog.
 """
 
-from qgis.PyQt.QtCore import Qt, QVariant, QSettings
+from qgis.PyQt.QtCore import Qt, QVariant, QSettings, QCoreApplication
 from qgis.PyQt.QtWidgets import (
     QMessageBox, QDialog, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QDoubleSpinBox, QSpinBox,
     QGroupBox, QFormLayout, QDialogButtonBox, QFrame,
-    QComboBox
+    QComboBox, QProgressDialog, QWidget
 )
 from qgis.PyQt.QtGui import QIcon, QColor, QKeySequence
 
@@ -47,7 +48,8 @@ from qgis.core import (
     QgsTextFormat, QgsRectangle, QgsPointXY, QgsSnappingConfig,
     QgsPoint, QgsTolerance, QgsMapLayer, QgsCoordinateTransform,
     QgsCoordinateReferenceSystem, QgsMessageLog, Qgis,
-    QgsVectorFileWriter, QgsField, QgsFeatureRequest, QgsPointLocator
+    QgsVectorFileWriter, QgsField, QgsFeatureRequest, QgsPointLocator,
+    QgsVectorLayerUtils
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsSnapIndicator
 try:
@@ -56,9 +58,10 @@ except ImportError:          # pragma: no cover - very old QGIS
     QgsGui = None
 from qgis.utils import iface
 
+from . import bgt
 from .equal_parts import split_into_equal_parts
 from .parking import (
-    plan_strip, axis_angle_degrees,
+    plan_strip, split_rows, axis_angle_degrees,
     DEFAULT_BAY_LENGTH, DEFAULT_BAY_WIDTH,
     DEFAULT_MIN_BAY_LENGTH, DEFAULT_MIN_BAY_WIDTH,
     PARALLEL, PERPENDICULAR,
@@ -210,6 +213,18 @@ def compat_field(name, type_key):
     if QMetaType is not None and QGIS_VERSION_INT >= 33800:
         return QgsField(name, getattr(QMetaType.Type, meta_name))
     return QgsField(name, getattr(QVariant, variant_name))
+
+
+def is_text_field(field):
+    """True for a string field, under QVariant (QGIS 3) and QMetaType (QGIS 4)."""
+    try:
+        kind = field.type()
+    except Exception:
+        return False
+    candidates = [getattr(QVariant, "String", None)]
+    if QMetaType is not None:
+        candidates.append(getattr(getattr(QMetaType, "Type", QMetaType), "QString", None))
+    return any(c is not None and kind == c for c in candidates)
 
 
 def compat_snapping_enums():
@@ -1554,6 +1569,7 @@ class _SplitEngine:
             self.bay_settings.get("auto_direction", mode == "bays")
         )
         self.bay_plans = {}          # fid -> BayPlan, for reporting
+        self._last_strip = None      # StripPlan of the strip measured last
 
         # Derived: angles from the user-drawn direction line in layer CRS
         pt_a, pt_b = direction_points
@@ -1637,6 +1653,12 @@ class _SplitEngine:
             if self.auto_direction or self.mode == "bays":
                 plan = self._measure_strip(feature, to_work_crs(geom, self.to_work))
 
+            if self.mode == "bays" and plan is not None and plan.ok and plan.rows == 2:
+                parts = self._split_double_row(feature, geom)
+                if parts:
+                    parts_by_feature.append((feature, parts))
+                continue
+
             if self.mode == "area":
                 target_area = self._input_area_to_da_units(self.target_value)
                 if target_area <= 0:
@@ -1658,29 +1680,72 @@ class _SplitEngine:
                     continue
                 target_area = total_area / num_parts
 
-            # Determine sweep direction for this polygon
-            sweep_from_low = self._should_sweep_from_low(geom)
-
-            dbg(f"  fid={fid}: target_area={target_area!r}, sweep_from_low={sweep_from_low}")
-            if self.mode in ("count", "bays"):
-                parts = self._split_in_work_frame(geom, num_parts, sweep_from_low)
-            else:
-                parts = self._split_geom_connected_area(geom, target_area, sweep_from_low)
-            dbg(f"  fid={fid}: splitter returned {len(parts or [])} part(s)")
-
-            parts = [self._clean_geometry(p) for p in parts if p is not None and not p.isEmpty()]
-            dbg(f"  fid={fid}: {len(parts)} part(s) after cleaning")
-            parts = self._decompose_multiparts(parts)
-            dbg(f"  fid={fid}: {len(parts)} part(s) after multipart decomposition")
-            areas = [self.da.measureArea(p) for p in parts]
-            parts = [p for p, a in zip(parts, areas) if a > self._tiny_area()]
-            dbg(f"  fid={fid}: {len(parts)} part(s) after the dust filter "
-                f"(> {self._tiny_area():.6g}); "
-                f"areas={[round(a, 6) for a in areas[:10]]}")
+            parts = self._cut_and_clean(fid, geom, num_parts, target_area)
             if parts:
                 parts_by_feature.append((feature, parts))
 
         return parts_by_feature
+
+    def _cut_and_clean(self, fid, geom, num_parts, target_area):
+        """Split one polygon and drop numerical dust; the parts in layer CRS."""
+        sweep_from_low = self._should_sweep_from_low(geom)
+
+        dbg(f"  fid={fid}: target_area={target_area!r}, sweep_from_low={sweep_from_low}")
+        if self.mode in ("count", "bays"):
+            parts = self._split_in_work_frame(geom, num_parts, sweep_from_low)
+        else:
+            parts = self._split_geom_connected_area(geom, target_area, sweep_from_low)
+        dbg(f"  fid={fid}: splitter returned {len(parts or [])} part(s)")
+
+        parts = [self._clean_geometry(p) for p in parts if p is not None and not p.isEmpty()]
+        dbg(f"  fid={fid}: {len(parts)} part(s) after cleaning")
+        parts = self._decompose_multiparts(parts)
+        dbg(f"  fid={fid}: {len(parts)} part(s) after multipart decomposition")
+        areas = [self.da.measureArea(p) for p in parts]
+        parts = [p for p, a in zip(parts, areas) if a > self._tiny_area()]
+        dbg(f"  fid={fid}: {len(parts)} part(s) after the dust filter "
+            f"(> {self._tiny_area():.6g}); "
+            f"areas={[round(a, 6) for a in areas[:10]]}")
+        return parts
+
+    def _split_double_row(self, feature, geom):
+        """Bays of a double row: halve it along the kerb, then plan each half.
+
+        Each half is measured on its own, so its own slanted ends and its own
+        length decide its bays; the two rows need not hold the same number.
+        """
+        fid = feature.id()
+        strip = self._last_strip
+        halves = None
+        if strip is not None:
+            try:
+                halves = split_rows(to_work_crs(geom, self.to_work), strip.shape)
+            except Exception as e:
+                dbg(f"  fid={fid}: split_rows raised {e!r}")
+        if not halves:
+            self._record_fallback(
+                f"Feature {fid}: the double row could not be halved, so it was skipped."
+            )
+            return []
+
+        parts = []
+        for number, half_work in enumerate(halves, 1):
+            half = to_work_crs(half_work, self.from_work)
+            plan = self._measure_strip(feature, half_work)
+            if plan is None or not plan.ok:
+                self._record_fallback(
+                    f"Feature {fid}: row {number} has no usable bay plan, so it was "
+                    f"kept whole."
+                )
+                parts.append(half)
+                continue
+            area = self.da.measureArea(half)
+            self._current_total_area = area
+            if plan.count <= 1 or area <= 0:
+                parts.append(half)
+                continue
+            parts.extend(self._cut_and_clean(fid, half, plan.count, area / plan.count))
+        return parts
 
     def _use_strip_direction(self, cut_points):
         """Cut this strip along `cut_points`, which are in the frame the strip
@@ -1702,6 +1767,7 @@ class _SplitEngine:
         """Set this feature's cut direction and, in bay mode, plan its bays."""
         fid = feature.id()
         strip = None
+        self._last_strip = None
         try:
             measure = None if self.to_work is not None else self.bay_settings.get("measure")
             strip = plan_strip(
@@ -1722,6 +1788,7 @@ class _SplitEngine:
             )
             return None
 
+        self._last_strip = strip
         shape = strip.shape
         dbg(f"  fid={fid}: strip {shape.length:.2f} x {shape.depth:.2f} m, "
             f"fit={shape.fit if shape.fit is None else round(shape.fit, 3)}, "
@@ -3494,6 +3561,22 @@ class PolygonSplitter:
         self.actions.append(self.square_action)
         self._claim_shortcut(self.square_action, SQUARE_SHORTCUT)
 
+        icon_path = os.path.join(os.path.dirname(__file__), 'icon_bgt.png')
+        self.bgt_action = QAction(
+            QIcon(icon_path),
+            "Fetch BGT Parking Areas",
+            self.iface.mainWindow()
+        )
+        self.bgt_action.setObjectName("mEqualyzerFetchBgtParking")
+        self.bgt_action.setToolTip(
+            "Fetch BGT Parking Areas: put the parking areas (parkeervlakken) of the "
+            "Dutch BGT in the map view into the active polygon layer"
+        )
+        self.bgt_action.triggered.connect(self.start_bgt)
+        self.iface.addPluginToMenu(self.menu, self.bgt_action)
+        self.toolbar.addAction(self.bgt_action)
+        self.actions.append(self.bgt_action)
+
         dbg(f"Equalyzer {plugin_version()} loaded from {os.path.dirname(os.path.abspath(__file__))}")
 
         if not self._signals_connected:
@@ -4054,6 +4137,176 @@ class PolygonSplitter:
         if info:
             text += " Edit mode was switched on."
         bar.pushMessage("Equalyzer", text, Qgis.MessageLevel.Success, 5)
+
+    def start_bgt(self):
+        try:
+            self._fetch_bgt()
+        except Exception as e:
+            self._report_error("Could not fetch the BGT parking areas", e)
+
+    def _fetch_bgt(self):
+        """Put the BGT parking areas in the map view into the active layer.
+
+        Only areas in force now are taken, in RD and without redundant points
+        (see bgt.py), transformed to the layer's CRS when it has another one.
+        Fields whose name matches a BGT property (lokaal_id, functie, ...)
+        are filled in when they hold text; the layer's structure is never
+        changed. An area whose lokaal_id is already in the layer is skipped,
+        so fetching the same view twice adds nothing; that includes bays cut
+        from it earlier, since they inherit the strip's attributes.
+
+        Everything goes into the edit buffer as one step, and the new areas
+        are selected, ready for Split into Parking Bays.
+        """
+        bar = self.iface.messageBar()
+        layer = self.iface.activeLayer()
+        if (layer is None or layer.type() != LAYER_VECTOR
+                or layer.geometryType() != GEOM_POLYGON):
+            bar.pushMessage("Equalyzer", "Make the polygon layer active that the BGT "
+                            "parking areas should go into.", Qgis.MessageLevel.Warning, 5)
+            return
+
+        canvas = self.iface.mapCanvas()
+        rd = QgsCoordinateReferenceSystem("EPSG:28992")
+        context = QgsProject.instance().transformContext()
+        view = canvas.extent()
+        view_crs = canvas.mapSettings().destinationCrs()
+        if view_crs != rd:
+            view = QgsCoordinateTransform(view_crs, rd, context).transformBoundingBox(view)
+        box = bgt.clip_to_rd((view.xMinimum(), view.yMinimum(),
+                              view.xMaximum(), view.yMaximum()))
+        if box is None:
+            bar.pushMessage("Equalyzer", "The BGT covers the Netherlands only, and this "
+                            "map view lies outside it.", Qgis.MessageLevel.Warning, 5)
+            return
+
+        try:
+            features, stats = self._download_bgt(box)
+        except bgt.Cancelled:
+            bar.pushMessage("Equalyzer", "Fetching the BGT parking areas was stopped; "
+                            "nothing was added.", Qgis.MessageLevel.Info, 5)
+            return
+        except bgt.BgtError as e:
+            bar.pushMessage("Equalyzer", str(e), Qgis.MessageLevel.Warning, 10)
+            return
+        dbg(f"BGT: {len(features)} current parking area(s), {stats}")
+        if not features:
+            bar.pushMessage("Equalyzer", "There are no BGT parking areas in this map view.",
+                            Qgis.MessageLevel.Info, 5)
+            return
+
+        new_features, skipped = self._bgt_features_for(layer, features, rd, context)
+        if not new_features:
+            bar.pushMessage("Equalyzer", f"All {len(features)} BGT parking area(s) in this "
+                            f"map view are already in '{layer.name()}'.",
+                            Qgis.MessageLevel.Info, 5)
+            return
+
+        new_ids = []
+
+        def work(target):
+            buffer = target.editBuffer()
+            before = set(buffer.addedFeatures()) if buffer is not None else set()
+            ok = target.addFeatures(new_features)
+            buffer = target.editBuffer()
+            if buffer is not None:
+                new_ids.extend(set(buffer.addedFeatures()) - before)
+            return ok
+
+        ok, info = self._edit_source_layer(
+            layer, work, f"Equalyzer: {len(new_features)} BGT parking area(s)")
+        if not ok:
+            bar.pushMessage("Equalyzer", info, Qgis.MessageLevel.Critical, 10)
+            return
+        if new_ids:
+            layer.selectByIds(new_ids)
+        layer.triggerRepaint()
+
+        text = (f"{len(new_features)} BGT parking area(s) added to '{layer.name()}' "
+                f"and selected: split them with Split into Parking Bays, or delete "
+                f"what you do not need. Ctrl+Z takes them all back.")
+        if skipped:
+            text += f" {skipped} were already in the layer."
+        if stats.get("ended"):
+            text += f" {stats['ended']} ended version(s) were left out."
+        if info is True:
+            text += " Edit mode was switched on."
+        bar.pushMessage("Equalyzer", text, Qgis.MessageLevel.Success, 10)
+
+    def _download_bgt(self, box):
+        """bgt.fetch() with a progress dialog that can stop it."""
+        parent = self.iface.mainWindow()
+        progress = QProgressDialog("Fetching BGT parking areas from PDOK…", "Stop", 0, 0,
+                                   parent if isinstance(parent, QWidget) else None)
+        progress.setWindowTitle("Equalyzer")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(500)
+
+        def report(done, total):
+            progress.setMaximum(total)
+            progress.setValue(done)
+            QCoreApplication.processEvents()
+            return not progress.wasCanceled()
+
+        try:
+            return bgt.fetch(box, bgt.qgis_get, report)
+        finally:
+            progress.close()
+
+    def _bgt_features_for(self, layer, features, rd, context):
+        """New QgsFeatures for `layer` from BGT GeoJSON features in RD.
+
+        Returns (features, number skipped because their lokaal_id is there).
+        """
+        fields = layer.fields()
+        copyable = set(self._copyable_attributes(layer))
+        by_name, id_index = {}, None
+        for index, field in enumerate(fields):
+            name = field.name().lower()
+            if name == "lokaal_id":
+                id_index = index
+            if index in copyable and is_text_field(field):
+                by_name[name] = index
+
+        present = set()
+        if id_index is not None:
+            request = QgsFeatureRequest()
+            try:
+                request.setSubsetOfAttributes([id_index])
+                no_geometry = _resolve_enum(
+                    (Qgis, "FeatureRequestFlag", "NoGeometry"),
+                    (QgsFeatureRequest, "Flag", "NoGeometry"),
+                    (QgsFeatureRequest, None, "NoGeometry"),
+                )
+                if no_geometry is not None:
+                    request.setFlags(no_geometry)
+            except Exception:
+                pass
+            for feature in layer.getFeatures(request):
+                value = feature.attribute(id_index)
+                if value:
+                    present.add(str(value))
+
+        to_layer = None
+        if layer.crs() != rd:
+            to_layer = QgsCoordinateTransform(rd, layer.crs(), context)
+
+        out, skipped = [], 0
+        for feature in features:
+            properties = feature.get("properties") or {}
+            if str(properties.get("lokaal_id") or "") in present:
+                skipped += 1
+                continue
+            geom = bgt.geometry_of(feature)
+            if geom is None or geom.isEmpty():
+                continue
+            if to_layer is not None:
+                geom.transform(to_layer)
+            attributes = {index: str(properties[name]) for name, index in by_name.items()
+                          if properties.get(name) not in (None, "")}
+            for piece in self._fit_to_layer(geom, layer.wkbType()):
+                out.append(QgsVectorLayerUtils.createFeature(layer, piece, attributes))
+        return out, skipped
 
     def start_bays(self):
         try:

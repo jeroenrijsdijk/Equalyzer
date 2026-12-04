@@ -17,7 +17,8 @@ from equal_parts import split_into_equal_parts  # noqa: E402
 from fake_qgis import Geom, edge_angles  # noqa: E402
 from parking import (  # noqa: E402
     AMBIGUOUS, PARALLEL, PERPENDICULAR, axis_angle_degrees, choose_count,
-    convex_hull, end_slant, min_width_axis, plan_bays, plan_strip, strip_axis,
+    convex_hull, end_slant, min_width_axis, plan_bays, plan_strip, split_rows,
+    strip_axis,
 )
 
 
@@ -67,7 +68,8 @@ class Planning(unittest.TestCase):
         self.assertEqual(plan_bays(40.0, 2.5).orientation, PARALLEL)
         self.assertEqual(plan_bays(40.0, 5.0).orientation, PERPENDICULAR)
         self.assertEqual(plan_bays(40.0, 2.05).orientation, PARALLEL)     # -18 %
-        self.assertEqual(plan_bays(40.0, 1.9).orientation, AMBIGUOUS)     # too shallow
+        self.assertEqual(plan_bays(40.0, 1.9).orientation, PARALLEL)      # BGT kerb strip
+        self.assertEqual(plan_bays(40.0, 1.6).orientation, AMBIGUOUS)     # too shallow
         self.assertEqual(plan_bays(60.0, 3.5).orientation, AMBIGUOUS)     # in between
 
     def test_counts(self):
@@ -252,3 +254,57 @@ class GeographicCrs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NarrowAndDouble(unittest.TestCase):
+    """Strips as the BGT draws them: narrow kerb strips and double rows."""
+
+    def test_narrow_kerb_strip_gets_parallel_bays(self):
+        plan = plan_bays(48.2, 1.91)
+        self.assertEqual((plan.orientation, plan.count), (PARALLEL, 10))   # 4.82 m each
+
+    def test_depth_messages_say_which_way_it_misses(self):
+        def message(depth):
+            return plan_bays(30.0, depth).warnings[0]
+        self.assertIn("narrower than a parallel strip", message(1.5))
+        self.assertIn("too deep for parallel parking", message(3.5))
+        self.assertIn("too shallow for two rows", message(7.0))
+        self.assertIn("deeper than two rows", message(13.0))
+
+    def test_ten_metres_deep_is_two_rows_nose_to_nose(self):
+        plan = plan_bays(10.6, 9.8)
+        self.assertEqual((plan.orientation, plan.rows, plan.count), (PERPENDICULAR, 2, 8))
+        self.assertAlmostEqual(plan.bay_depth, 4.9)
+        self.assertIn("2 rows of 4 perpendicular bays", plan.describe())
+
+    def test_forced_perpendicular_also_sees_two_rows(self):
+        self.assertEqual(plan_bays(10.6, 9.8, orientation=PERPENDICULAR).rows, 2)
+        self.assertEqual(plan_bays(10.6, 9.8, orientation=PARALLEL).rows, 1)
+
+    def test_one_row_stays_one_row(self):
+        self.assertEqual(plan_bays(30.0, 5.0).rows, 1)
+
+    def test_double_row_is_halved_along_the_kerb(self):
+        shape = strip(10.6, 9.8, 37)
+        strip_plan = plan_strip(Geom(shape))
+        self.assertEqual(strip_plan.plan.rows, 2)
+        halves = split_rows(Geom(shape), strip_plan.shape)
+        self.assertEqual(len(halves), 2)
+        for half in halves:
+            self.assertAlmostEqual(half.area(), 10.6 * 4.9, places=6)
+            row = plan_strip(half)
+            self.assertEqual((row.plan.orientation, row.plan.rows, row.plan.count),
+                             (PERPENDICULAR, 1, 4))
+            self.assertAlmostEqual(row.shape.depth, 4.9, places=6)
+
+    def test_halving_a_slanted_double_row_keeps_each_half_slanted(self):
+        shape = parallelogram(20, 10, 20, rotate=15)
+        strip_plan = plan_strip(Geom(shape))
+        halves = split_rows(Geom(shape), strip_plan.shape)
+        for half in halves:
+            row = plan_strip(half)
+            self.assertAlmostEqual(abs(row.plan.slant), 20.0, places=1)
+
+    def test_ragged_deep_area_is_not_taken_for_a_double_row(self):
+        self.assertFalse(plan_bays(15.3, 8.5, fit=0.65).ok)
+        self.assertEqual(plan_bays(15.3, 8.5, fit=0.65, orientation=PERPENDICULAR).rows, 2)

@@ -4,10 +4,14 @@ Turning a parking strip into individual bays.
 A bay is about 5 m long and 2.5 m wide, so the short side of the strip says
 which of the two runs along its length:
 
-    depth ~ 2.5  ->  bays lie head to tail   -> cut every 5.0 m  (parallel)
-    depth ~ 5.0  ->  bays lie side by side   -> cut every 2.5 m  (perpendicular)
+    depth 1.7 - 3.0  ->  bays lie head to tail   -> cut every 5.0 m  (parallel)
+    depth ~ 5.0      ->  bays lie side by side   -> cut every 2.5 m  (perpendicular)
+    depth ~ 10       ->  two such rows, nose to nose (kop-aan-kop)
 
 The length alone cannot decide this: a multiple of 5 is also a multiple of 2.5.
+Parallel strips are allowed to be narrow because the BGT draws them from about
+1.8 m kerb to kerb. A double row is halved along its length first; each half
+is then an ordinary perpendicular strip.
 
 Once the spacing is known the number of bays is round(length / spacing) and the
 strip is divided into that many equal parts, so drawing slack of a few
@@ -36,6 +40,10 @@ DEFAULT_BAY_WIDTH = 2.5         # metres, across the car
 DEFAULT_MIN_BAY_LENGTH = 4.80
 DEFAULT_MIN_BAY_WIDTH = 2.40
 
+# Narrowest strip still taken for parallel parking; the BGT draws
+# langsparkeerstroken from about 1.8 m.
+DEFAULT_MIN_PARALLEL_DEPTH = 1.70
+
 # Upper sanity bound, so a strip can never collapse into one huge bay just to
 # satisfy the minimum.
 MAX_BAY_FACTOR = 1.5
@@ -58,7 +66,7 @@ class BayPlan:
     """What to do with one strip, and what looks wrong about it."""
 
     __slots__ = ("orientation", "spacing", "count", "actual", "length",
-                 "depth", "fit", "warnings", "slant", "bay_depth")
+                 "depth", "fit", "warnings", "slant", "bay_depth", "rows")
 
     def __init__(self, orientation, spacing, count, actual, length, depth, fit, warnings):
         self.orientation = orientation
@@ -71,6 +79,7 @@ class BayPlan:
         self.warnings = warnings
         self.slant = 0.0            # degrees the cuts lean away from square to the kerb
         self.bay_depth = depth      # length of a bay along its cuts
+        self.rows = 1               # 2 for a double row, nose to nose
 
     @property
     def ok(self):
@@ -81,6 +90,10 @@ class BayPlan:
             return (f"{self.length:.1f} x {self.depth:.1f} {unit}: depth matches "
                     f"neither a bay width nor a bay length")
         kind = "parallel" if self.orientation == PARALLEL else "perpendicular"
+        if self.rows == 2:
+            return (f"{self.length:.1f} x {self.depth:.1f} {unit} -> 2 rows of "
+                    f"{self.count // 2} {kind} bays of {self.actual:.2f} x "
+                    f"{self.bay_depth:.2f} {unit}, nose to nose")
         text = (f"{self.length:.1f} x {self.depth:.1f} {unit} -> {self.count} "
                 f"{kind} bays of {self.actual:.2f} x {self.bay_depth:.2f} {unit}")
         if self.slant:
@@ -114,16 +127,53 @@ def choose_count(length, spacing, minimum, maximum):
     return best, False
 
 
+def depth_bands(bay_length=DEFAULT_BAY_LENGTH, bay_width=DEFAULT_BAY_WIDTH,
+                min_parallel_depth=DEFAULT_MIN_PARALLEL_DEPTH):
+    """(low, high) depths taken as parallel, perpendicular and double rows."""
+    t = _DEPTH_TOLERANCE
+    return {
+        PARALLEL: (min_parallel_depth, bay_width * (1.0 + t)),
+        PERPENDICULAR: (bay_length * (1.0 - t), bay_length * (1.0 + t)),
+        "double": (2.0 * bay_length * (1.0 - t), 2.0 * bay_length * (1.0 + t)),
+    }
+
+
+def _depth_problem(depth, bands):
+    """Why a depth fits no band, in words the dialog can show."""
+    parallel, perpendicular, double = bands[PARALLEL], bands[PERPENDICULAR], bands["double"]
+    if depth < parallel[0]:
+        return (f"Depth {depth:.2f} m is narrower than a parallel strip "
+                f"(at least {parallel[0]:.2f} m).")
+    if depth < perpendicular[0]:
+        return (f"Depth {depth:.2f} m is too deep for parallel parking (up to "
+                f"{parallel[1]:.2f} m) and too shallow for perpendicular parking "
+                f"(from {perpendicular[0]:.2f} m); pick the orientation yourself.")
+    if depth < double[0]:
+        return (f"Depth {depth:.2f} m is too deep for one row of bays (up to "
+                f"{perpendicular[1]:.2f} m) and too shallow for two rows nose to "
+                f"nose (from {double[0]:.2f} m); pick the orientation yourself.")
+    return (f"Depth {depth:.2f} m is deeper than two rows of bays (up to "
+            f"{double[1]:.2f} m); split the area into rows first.")
+
+
 def plan_bays(length, depth, bay_length=DEFAULT_BAY_LENGTH,
               bay_width=DEFAULT_BAY_WIDTH, fit=None, orientation=None,
               min_bay_length=DEFAULT_MIN_BAY_LENGTH,
-              min_bay_width=DEFAULT_MIN_BAY_WIDTH):
+              min_bay_width=DEFAULT_MIN_BAY_WIDTH,
+              min_parallel_depth=DEFAULT_MIN_PARALLEL_DEPTH, double_fit=None):
     """Work out how many bays fit in a strip of `length` by `depth`.
 
     length, depth    the long and short side of the strip, in map units (metres)
     orientation      force PARALLEL or PERPENDICULAR instead of inferring it
     fit              polygon area divided by bounding box area, if known
     min_bay_*        shortest bay still worth painting, per direction
+    double_fit       how well the area fills its bounding rectangle or, with
+                     slanted ends, its parallelogram; defaults to fit
+
+    A strip about twice a bay length deep is two rows nose to nose: the plan
+    then has rows == 2 and count is the total of both rows. Only a clean
+    block counts as one, though: a ragged area that deep is more likely a
+    small car park, and is left to the user unless perpendicular is forced.
     """
     warnings = []
 
@@ -131,25 +181,33 @@ def plan_bays(length, depth, bay_length=DEFAULT_BAY_LENGTH,
         return BayPlan(AMBIGUOUS, None, 0, 0.0, length, depth, fit,
                        ["Strip has no measurable size."])
 
-    if orientation in (PARALLEL, PERPENDICULAR):
-        chosen = orientation
-    else:
-        off_parallel = abs(depth - bay_width) / bay_width
-        off_perpendicular = abs(depth - bay_length) / bay_length
-        parallel_ok = off_parallel <= _DEPTH_TOLERANCE
-        perpendicular_ok = off_perpendicular <= _DEPTH_TOLERANCE
+    bands = depth_bands(bay_length, bay_width, min_parallel_depth)
 
-        if parallel_ok and not perpendicular_ok:
-            chosen = PARALLEL
-        elif perpendicular_ok and not parallel_ok:
-            chosen = PERPENDICULAR
-        else:
-            return BayPlan(
-                AMBIGUOUS, None, 0, 0.0, length, depth, fit,
-                [f"Depth {depth:.2f} m sits between a bay width ({bay_width:.2f} m) "
-                 f"and a bay length ({bay_length:.2f} m); pick the orientation "
-                 f"yourself."]
-            )
+    def within(band):
+        low, high = bands[band]
+        return low <= depth <= high
+
+    rows = 1
+    if orientation == PARALLEL:
+        chosen = PARALLEL
+    elif orientation == PERPENDICULAR:
+        chosen = PERPENDICULAR
+        rows = 2 if within("double") else 1
+    elif within(PARALLEL):
+        chosen = PARALLEL
+    elif within(PERPENDICULAR):
+        chosen = PERPENDICULAR
+    elif within("double"):
+        block_fit = fit if double_fit is None else double_fit
+        if block_fit is not None and block_fit < _FIT_WARNING:
+            return BayPlan(AMBIGUOUS, None, 0, 0.0, length, depth, fit, [
+                f"Depth {depth:.2f} m would fit two rows nose to nose, but the area "
+                f"fills only {block_fit * 100.0:.0f}% of its outline, so it is not a "
+                f"plain double row; split it yourself."])
+        chosen, rows = PERPENDICULAR, 2
+    else:
+        return BayPlan(AMBIGUOUS, None, 0, 0.0, length, depth, fit,
+                       [_depth_problem(depth, bands)])
 
     if chosen == PARALLEL:
         spacing, minimum = bay_length, min_bay_length
@@ -181,7 +239,11 @@ def plan_bays(length, depth, bay_length=DEFAULT_BAY_LENGTH,
             f"curved strip is best split into straight pieces first."
         )
 
-    return BayPlan(chosen, spacing, count, actual, length, depth, fit, warnings)
+    plan = BayPlan(chosen, spacing, count * rows, actual, length, depth, fit, warnings)
+    if rows == 2:
+        plan.rows = 2
+        plan.bay_depth = depth / 2.0
+    return plan
 
 
 
@@ -313,7 +375,7 @@ def end_slant(hull, along, across, depth):
 # QGIS-facing part
 # ---------------------------------------------------------------------------
 
-from qgis.core import QgsPointXY  # noqa: E402
+from qgis.core import QgsGeometry, QgsPointXY  # noqa: E402
 
 
 class StripShape:
@@ -430,8 +492,12 @@ def plan_strip(geom, measure=None, **settings):
     if shape is None:
         return None
 
-    plan = plan_bays(shape.length, shape.depth, fit=shape.fit, **settings)
-    if plan.orientation != PERPENDICULAR:
+    double_fit = max(f for f in (shape.fit, shape.end_fit, 0.0) if f is not None)
+    plan = plan_bays(shape.length, shape.depth, fit=shape.fit, double_fit=double_fit,
+                     **settings)
+    if plan.orientation != PERPENDICULAR or plan.rows == 2:
+        # a double row is halved first and each half planned on its own,
+        # slanted ends included; see split_rows()
         return StripPlan(shape, plan, shape.square_cut_points)
 
     if shape.end_cut_points is None:
@@ -446,6 +512,40 @@ def plan_strip(geom, measure=None, **settings):
     slanted.bay_depth = shape.depth / cos_slant
     slanted.length = shape.length      # report the kerb length, as for any strip
     return StripPlan(shape, slanted, shape.end_cut_points)
+
+
+def split_rows(geom, shape):
+    """The two halves of a double row, cut along the middle of the strip.
+
+    `shape` is the strip's StripShape, measured in the same coordinates as
+    `geom`. Returns [near half, far half], or None when the cut does not give
+    two pieces.
+    """
+    a, b = shape.square_cut_points
+    ax, ay = b.x() - a.x(), b.y() - a.y()
+    depth = math.hypot(ax, ay)
+    if depth <= 0.0:
+        return None
+    ax, ay = ax / depth, ay / depth            # across the strip, kerb to kerb
+    lx, ly = -ay, ax                           # along the kerb
+    box = geom.boundingBox()
+    reach = 2.0 * (box.width() + box.height() + depth)
+    mx, my = a.x() + ax * depth / 2.0, a.y() + ay * depth / 2.0
+
+    def half(sign):
+        far_x, far_y = mx + sign * ax * reach, my + sign * ay * reach
+        ring = [
+            QgsPointXY(mx - lx * reach, my - ly * reach),
+            QgsPointXY(mx + lx * reach, my + ly * reach),
+            QgsPointXY(far_x + lx * reach, far_y + ly * reach),
+            QgsPointXY(far_x - lx * reach, far_y - ly * reach),
+        ]
+        ring.append(ring[0])
+        piece = geom.intersection(QgsGeometry.fromPolygonXY([ring]))
+        return None if piece is None or piece.isEmpty() or piece.area() <= 0.0 else piece
+
+    halves = [half(-1.0), half(1.0)]
+    return halves if all(h is not None for h in halves) else None
 
 
 def strip_axis(geom, measure=None):

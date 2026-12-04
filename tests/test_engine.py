@@ -19,8 +19,8 @@ if HAVE_QT:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     import fake_qgis
     from qgis_stub import (
-        Canvas, Feature, Layer, Pt, QgsGui, QgsProject, Qgis, click,
-        in_crs, plugin, point_in_crs, strip, to_ground,
+        Canvas, Feature, Layer, Pt, QgsCoordinateReferenceSystem, QgsField, QgsGui,
+        QgsProject, Qgis, Rect, click, in_crs, plugin, point_in_crs, strip, to_ground,
     )
 
 
@@ -445,6 +445,170 @@ class SquareShortcut(unittest.TestCase):
             text=lambda: "Square Corners", objectName=lambda: "mEqualyzerSquareCorners")
         taken, _, _ = self.claim()
         self.assertTrue(taken)
+
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 or PyQt5 is needed to import polygon_splitter.py")
+class DoubleRows(unittest.TestCase):
+    """A block twice a bay length deep becomes two rows nose to nose."""
+
+    def setUp(self):
+        QgsProject.ellipsoid_setting = "NONE"
+
+    def check(self, parts):
+        self.assertEqual(len(parts), 8)
+        for part in parts:
+            self.assertAlmostEqual(part.area(), 10.6 * 4.9 / 4, places=3)
+            # 2.65 m wide and 4.9 m deep: half the block, not a slice through it
+            corners = list(part.g.minimum_rotated_rectangle.exterior.coords)
+            sides = sorted(math.dist(corners[i], corners[i + 1]) for i in range(2))
+            self.assertAlmostEqual(sides[0], 2.65, places=3)
+            self.assertAlmostEqual(sides[1], 4.9, places=3)
+        self.assertEqual(shapes(parts), {(25.0, 115.0)})
+
+    def test_double_row_in_rd(self):
+        engine = engine_for("bays", [Feature(1, strip(10.6, 9.8, 25))], 0)
+        self.check(engine.compute_parts_by_feature()[0][1])
+
+    def test_double_row_in_degrees(self):
+        layer = Layer("EPSG:4326")
+        geom = in_crs(strip(10.6, 9.8, 25, offset=(300, 200)), "EPSG:4326")
+        engine = engine_for("bays", [Feature(1, geom)], 0, layer=layer)
+        self.check([to_ground(p, "EPSG:4326") for p in engine.compute_parts_by_feature()[0][1]])
+
+    def test_narrow_kerb_strip_in_the_engine(self):
+        engine = engine_for("bays", [Feature(1, strip(48.2, 1.91, 0))], 0)
+        self.assertEqual(len(engine.compute_parts_by_feature()[0][1]), 10)
+
+
+class BgtIface(FakeIface if HAVE_QT else object):
+    """FakeIface with a map canvas showing `view` (xmin, ymin, xmax, ymax)."""
+
+    def __init__(self, layer, view, view_crs="EPSG:28992"):
+        super().__init__(layer)
+        rect = Rect(*view)
+        crs = QgsCoordinateReferenceSystem(view_crs)
+        self.canvas = types.SimpleNamespace(
+            extent=lambda: rect,
+            mapSettings=lambda: types.SimpleNamespace(destinationCrs=lambda: crs))
+
+    def mapCanvas(self):
+        return self.canvas
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 or PyQt5 is needed to import polygon_splitter.py")
+class FetchBgt(unittest.TestCase):
+    """The fifth button, against a fake PDOK serving real Spijkenisse areas."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qgis.PyQt.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        import fake_pdok
+        cls.fake_pdok = fake_pdok
+        cls.view = fake_pdok.extent_of(fake_pdok.fixture())
+
+    def setUp(self):
+        QgsProject.ellipsoid_setting = "NONE"
+        self.pdok = self.fake_pdok.FakePdok(plugin.bgt.BgtError)
+        self.saved_get = plugin.bgt.qgis_get
+        plugin.bgt.qgis_get = self.pdok
+
+    def tearDown(self):
+        plugin.bgt.qgis_get = self.saved_get
+
+    def layer(self, authid="EPSG:28992", **kwargs):
+        from qgis.PyQt.QtCore import QMetaType
+        fields = [QgsField("lokaal_id"), QgsField("functie"),
+                  QgsField("aantal", QMetaType.Type.Int), QgsField("opmerking")]
+        return Layer(authid, wkb_type=3, fields=fields, **kwargs)
+
+    def fetch(self, layer, view=None, view_crs="EPSG:28992"):
+        iface = BgtIface(layer, view or self.view, view_crs)
+        plugin.PolygonSplitter(iface)._fetch_bgt()
+        return iface.messages
+
+    def test_current_areas_land_in_the_layer_selected(self):
+        layer = self.layer()
+        messages = self.fetch(layer)
+        self.assertEqual(len(layer.features), 8)
+        self.assertEqual(sorted(layer.selected), sorted(layer.added))
+        self.assertEqual(layer.log, ["startEditing", "begin", "add 8", "end"])
+        self.assertIn("8 BGT parking area(s) added", messages[-1][1])
+        self.assertIn("Edit mode was switched on", messages[-1][1])
+
+    def test_text_fields_with_a_bgt_name_are_filled(self):
+        layer = self.layer()
+        self.fetch(layer)
+        ids = {f["properties"]["lokaal_id"] for f in self.fake_pdok.fixture()}
+        for feature in layer.features.values():
+            self.assertIn(feature.attribute(0), ids)
+            self.assertEqual(feature.attribute(1), "parkeervlak")
+            self.assertIsNone(feature.attribute(2))      # numeric field: left alone
+            self.assertIsNone(feature.attribute(3))      # no BGT property of that name
+
+    def test_fetching_again_adds_nothing(self):
+        layer = self.layer()
+        self.fetch(layer)
+        messages = self.fetch(layer)
+        self.assertEqual(len(layer.features), 8)
+        self.assertIn("already in", messages[-1][1])
+
+    def test_outlines_are_lighter_but_the_same(self):
+        layer = self.layer()
+        self.fetch(layer)
+        big = self.fake_pdok.role("big")
+        from shapely.geometry import shape
+        source = shape(big["geometry"])
+        mine = [f.geometry() for f in layer.features.values()
+                if f.attribute(0) == big["properties"]["lokaal_id"]][0]
+        self.assertLess(len(mine.g.exterior.coords), 30)
+        self.assertAlmostEqual(mine.area(), source.area, delta=0.5)
+
+    def test_layer_in_degrees_gets_them_in_degrees(self):
+        layer = self.layer("EPSG:4326")
+        self.fetch(layer)
+        big = self.fake_pdok.role("big")
+        from shapely.geometry import shape
+        mine = [f.geometry() for f in layer.features.values()
+                if f.attribute(0) == big["properties"]["lokaal_id"]][0]
+        self.assertLess(abs(mine.boundingBox().xMinimum()), 180)
+        self.assertAlmostEqual(to_ground(mine, "EPSG:4326").area(),
+                               shape(big["geometry"]).area, delta=0.5)
+
+    def test_view_in_another_crs_asks_for_the_same_area(self):
+        x0, y0, x1, y1 = self.view
+        a, b = point_in_crs(x0, y0, "EPSG:4326"), point_in_crs(x1, y1, "EPSG:4326")
+        layer = self.layer()
+        self.fetch(layer, (a.x(), a.y(), b.x(), b.y()), "EPSG:4326")
+        self.assertEqual(len(layer.features), 8)
+
+    def test_outside_the_netherlands(self):
+        layer = self.layer()
+        messages = self.fetch(layer, (400000, 100000, 400400, 100400))
+        self.assertEqual(layer.features, {})
+        self.assertIn("Netherlands only", messages[-1][1])
+        self.assertEqual(self.pdok.urls, [])
+
+    def test_no_polygon_layer(self):
+        messages = self.fetch(None)
+        self.assertIn("Make the polygon layer active", messages[-1][1])
+
+    def test_refused_edit_is_rolled_back(self):
+        layer = self.layer(accept_adds=False)
+        messages = self.fetch(layer)
+        self.assertEqual(layer.features, {})
+        self.assertEqual(layer.log[-2:], ["destroy", "rollBack"])
+        self.assertEqual(messages[-1][0], Qgis.MessageLevel.Critical)
+
+    def test_pdok_trouble_is_reported_not_raised(self):
+        def offline(url):
+            raise plugin.bgt.BgtError("PDOK did not answer: host not found")
+        plugin.bgt.qgis_get = offline
+        layer = self.layer()
+        messages = self.fetch(layer)
+        self.assertEqual(layer.features, {})
+        self.assertIn("host not found", messages[-1][1])
 
 
 if __name__ == "__main__":
