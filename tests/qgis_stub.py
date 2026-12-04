@@ -241,6 +241,12 @@ class QgsCoordinateTransform:
         a, _, _, e, xo, yo = self.matrix
         return Pt(a * p.x() + xo, e * p.y() + yo)
 
+    def transformBoundingBox(self, rect):
+        corners = [self.transform(Pt(x, y)) for x in (rect.xMinimum(), rect.xMaximum())
+                   for y in (rect.yMinimum(), rect.yMaximum())]
+        return Rect(min(c.x() for c in corners), min(c.y() for c in corners),
+                    max(c.x() for c in corners), max(c.y() for c in corners))
+
 
 class QgsProject:
     ellipsoid_setting = "NONE"
@@ -305,6 +311,10 @@ class QgsDistanceArea:
 class QgsField:
     def __init__(self, name, type_=None):
         self._n = name
+        self._t = type_ if type_ is not None else _QtCore.QMetaType.Type.QString
+
+    def type(self):
+        return self._t
 
     def name(self):
         return self._n
@@ -329,6 +339,16 @@ class QgsFeature:
 
     def attribute(self, key):
         return self._attrs.get(key)
+
+
+class QgsVectorLayerUtils:
+    @staticmethod
+    def createFeature(layer, geometry=None, attributes=None, context=None):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(geometry)
+        for index, value in (attributes or {}).items():
+            feature.setAttribute(index, value)
+        return feature
 
 
 class QgsSnappingConfig:
@@ -359,7 +379,7 @@ class QgsPointLocator:
 
 core.QgsGeometry, core.QgsPointXY, core.QgsRectangle, core.QgsWkbTypes = Geom, Pt, Rect, WkbTypes
 for obj in (Qgis, QgsProject, QgsDistanceArea, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
-            QgsField, QgsFeature, QgsSnappingConfig, QgsPointLocator):
+            QgsField, QgsFeature, QgsSnappingConfig, QgsPointLocator, QgsVectorLayerUtils):
     setattr(core, obj.__name__, obj)
 core.QgsUnitTypes = type("QgsUnitTypes", (), {
     "toAbbreviatedString": staticmethod(lambda u: "m²"),
@@ -430,7 +450,10 @@ plugin = importlib.import_module(os.path.basename(_plugin_dir) + ".polygon_split
 class Layer:
     """Vector layer with an edit buffer that behaves like QGIS's for our calls."""
 
-    def __init__(self, authid, wkb_type=6, features=(), editable=False, accept_adds=True):
+    def __init__(self, authid, wkb_type=6, features=(), editable=False, accept_adds=True,
+                 fields=None):
+        self._fields = fields
+        self.added = {}
         self._crs = QgsCoordinateReferenceSystem(authid)
         self._wkb = wkb_type
         self.features = {f.id(): f for f in features}
@@ -450,6 +473,8 @@ class Layer:
         return "strips"
 
     def fields(self):
+        if self._fields is not None:
+            return self._fields
         width = max((len(f._attrs) for f in self.features.values() if hasattr(f, "_attrs")), default=0)
         return [QgsField(f"field{i}") for i in range(width)]
 
@@ -523,8 +548,14 @@ class Layer:
         self.log.append(f"add {len(feats)}")
         for f in feats:
             self.features[self._next_id] = f
+            self.added[self._next_id] = f
             self._next_id += 1
         return self.accept_adds
+
+    def editBuffer(self):
+        if not self.editable:
+            return None
+        return types.SimpleNamespace(addedFeatures=lambda: dict(self.added))
 
     def deleteFeatures(self, ids):
         self.log.append(f"delete {sorted(ids)}")

@@ -2,8 +2,9 @@
 
 A QGIS plugin that splits polygons into equal parts, into parts of a given
 area, or into parking bays, and squares the corners of hand-drawn polygons
-with one key. It works in QGIS 3.16 and later and in QGIS 4, and in
-projected as well as geographic coordinate systems.
+with one key. In the Netherlands it also fetches the parking areas of the
+BGT in the map view, ready to be divided. It works in QGIS 3.16 and later
+and in QGIS 4, and in projected as well as geographic coordinate systems.
 
 ![Three parking strips divided by Equalyzer](docs/parking-bays.png)
 
@@ -17,6 +18,9 @@ slanted, the bays follow them.*
   over a single strip. Equalyzer works out whether it holds perpendicular or
   parallel bays and how many, then cuts it across its own axis, following
   slanted ends where the strip has them.
+- **BGT parking areas (Netherlands).** One click puts the parking areas of
+  the Dutch BGT in the map view into your layer, current versions only,
+  selected and ready to be divided.
 - **Square corners with one key.** Press **Q** and the selected polygons get
   right angles, the way the Q key works in JOSM.
 - **Exactly equal parts.** Cut positions are solved in closed form from the
@@ -63,7 +67,7 @@ QGIS 3 and QGIS 4 keep their plugins in separate profile folders. If you use
 both, install Equalyzer in each; otherwise one of them keeps running an older
 copy, recognisable by a missing *Split into Parking Bays* button.
 
-The four actions appear on the *Equalyzer* toolbar and under *Plugins ▸
+The five actions appear on the *Equalyzer* toolbar and under *Plugins ▸
 Equalyzer*.
 
 ## Parking bays
@@ -84,12 +88,21 @@ strip says which of the two runs along its length:
 
 | Strip depth | Bays | Cut every |
 |---|---|---|
-| about 2.5 m (2.0–3.0 m) | parallel, head to tail (langsparkeren) | 5.00 m |
+| 1.7–3.0 m | parallel, head to tail (langsparkeren) | 5.00 m |
 | about 5.0 m (4.0–6.0 m) | perpendicular, side by side (haaksparkeren) | 2.50 m |
+| about 10 m (8.0–12.0 m) | two perpendicular rows, nose to nose (kop-aan-kop) | 2.50 m per row |
 | anything else | not decided; you choose the orientation | |
 
 The length alone cannot decide this, because a multiple of 5 is also a
-multiple of 2.5.
+multiple of 2.5. Parallel strips may be as narrow as 1.7 m because the BGT
+draws them from about 1.8 m kerb to kerb.
+
+A double row is first cut in two along the middle of the block; each half
+is then planned as a strip of its own, slanted ends included, so the two
+rows need not hold the same number of bays. Only a clean block counts as a
+double row: a ragged area 8 to 12 m deep (filling less than 90 % of its
+outline) is more likely a small car park and is left to you, unless you
+set *Orientation* to perpendicular.
 
 The number of bays follows from the length, but not by plain rounding: a
 bay shorter than the minimum is worse than a roomy one. Both neighbouring
@@ -154,13 +167,50 @@ ends (30°)`, and flags:
 
 - bays that come out more than 15 % off the nominal size, or a length for
   which no number of bays respects the minimum;
-- a depth that fits neither bay size;
+- a depth that fits no row of bays, with the depths that would;
 - slanted ends that are not parallel;
 - a strip that fills less than 90 % of its bounding rectangle (or, with
   slanted ends that are followed, of its bounding parallelogram), which
   means a curve or a ragged outline.
 
 All values are remembered between sessions.
+
+## BGT parking areas (Netherlands)
+
+The BGT (Basisregistratie Grootschalige Topografie) draws every parking
+strip as a road part with function *parkeervlak*. **Fetch BGT Parking
+Areas** gets those for the map view from PDOK and puts them into the active
+layer:
+
+1. Make your parking layer active and zoom to a street or neighbourhood.
+2. Press **Fetch BGT Parking Areas**. The new areas are added and selected.
+3. Delete what you do not need, and divide the rest with *Split into
+   Parking Bays*, for instance with *Replace in own layer*.
+
+What it takes care of:
+
+- **Current versions only.** Without a date PDOK also returns ended
+  versions of an area, lying on top of the current one; in a test street
+  in Spijkenisse that was nearly a third of everything. The request asks for the
+  state of today, and anything ended that still comes back is dropped.
+- **RD New.** Areas are fetched in EPSG:28992, the BGT's own coordinates,
+  and transformed only if your layer uses another CRS.
+- **Lighter outlines.** A BGT outline has a point wherever a neighbouring
+  object meets it, often over a hundred for a plain strip. Points within
+  1 cm of a straight line are dropped; the shape stays the same.
+- **No doubles.** If your layer has a text field `lokaal_id`, areas whose
+  id is already there are skipped. Bays cut from an area inherit its id,
+  so a street you have done is not fetched again.
+- **Your layer stays as it is.** Text fields whose name matches a BGT
+  property (`lokaal_id`, `functie`, `fysiek_voorkomen`, `bronhouder`, ...)
+  are filled in; no fields are added. Everything goes into the edit buffer
+  as one step: Ctrl+Z takes it back, and saving is up to you.
+- **Large views in pieces.** The view is fetched in tiles of 400 × 400 m;
+  a tile PDOK finds too heavy is asked for again in quarters. At most about
+  6.5 km² is fetched at once; zoom in for more.
+
+The data come from PDOK under CC0. The BGT covers the Netherlands only;
+elsewhere the button says so and does nothing.
 
 ## Square corners
 
@@ -336,6 +386,7 @@ Stored with QGIS's own settings, under `Equalyzer/`:
     ├── polygon_splitter.py    plugin, dialogs, map tools, apply path
     ├── equal_parts.py         exact equal-area slicer
     ├── parking.py             strip axis and bay planning
+    ├── bgt.py                 fetching BGT parking areas from PDOK
     ├── metadata.txt           plugin metadata and changelog
     ├── icon_*.png             toolbar icons
     ├── docs/                  images for this README
@@ -352,12 +403,17 @@ depends on a QGIS version sits in one compatibility block at the top of
 
 Run this from the plugin folder. Shapely serves as ground truth; QGIS is not
 needed. `test_engine.py` imports the plugin itself against a stubbed QGIS
-and needs PyQt6 or PyQt5; without either it is skipped.
+and needs PyQt6 or PyQt5; without either it is skipped. `test_bgt.py` runs
+the BGT download against a stand-in for PDOK (`fake_pdok.py`) that serves
+ten real parking areas from Spijkenisse, `tests/data/bgt_parkeervlakken.json`
+(PDOK, CC0).
 
 The stubs model the QGIS API as the plugin uses it, so they catch logic
 errors but not differences between QGIS versions. Inside QGIS,
-`tests/qgis_console_check.py` runs the real engine on synthetic polygons;
-the instructions are at the top of that file.
+`tests/qgis_console_check.py` runs the real engine on synthetic polygons,
+and `tests/qgis_console_bgt.py` fetches a block of Spijkenisse from PDOK
+through QGIS's own network stack and prints what the bay logic makes of it;
+the instructions are at the top of each file.
 
 ### Diagnostics
 
@@ -408,5 +464,8 @@ of langs de schuine kopse kanten als de strook een parallellogram is.
 De vakken nemen alle attributen van de strook over en kunnen de strook in de
 eigen laag vervangen, als één stap die je met Ctrl+Z terugdraait. Met de
 knop *Square Corners*, of de toets Q zoals in JOSM, krijgen de geselecteerde
-vlakken eerst rechte hoeken. Werkt in
+vlakken eerst rechte hoeken. *Fetch BGT Parking Areas* haalt de
+parkeervlakken uit de BGT voor het kaartbeeld op, alleen de huidige versies,
+en zet ze geselecteerd in de actieve laag. Smalle langsparkeerstroken vanaf
+1,7 m en blokken van twee rijen kop-aan-kop worden herkend. Werkt in
 RD, in WGS84 en in Web Mercator.
