@@ -12,6 +12,18 @@ and in QGIS 4, and in projected as well as geographic coordinate systems.
 bays come from the strips themselves; where the ends of a strip are
 slanted, the bays follow them.*
 
+## The toolbar
+
+| | Button | What it does |
+|---|---|---|
+| <img src="icon_area.png" width="28" alt=""> | **Split into Equal Areas** | cuts off parts of a target area, the remainder last |
+| <img src="icon_count.png" width="28" alt=""> | **Split into Equal Parts** | cuts a polygon into a number of parts of exactly equal area |
+| <img src="icon_bays.png" width="28" alt=""> | **Split into Parking Bays** | divides parking strips into bays, perpendicular or parallel |
+| <img src="icon_square.png" width="28" alt=""> | **Square Corners** (Q) | gives the selected polygons right angles |
+| <img src="icon_bgt.png" width="28" alt=""> | **Fetch BGT Parking Areas** | puts the BGT parking areas in the map view into your layer (Netherlands) |
+
+The same actions are under *Plugins ▸ Equalyzer*.
+
 ## Features
 
 - **Parking bays in one click.** Select one strip or many, or draw a line
@@ -40,6 +52,9 @@ slanted, the bays follow them.*
 - QGIS 3.16 or later, or QGIS 4. Developed and tested on QGIS 4.2.
 - A polygon layer. Parking-bay mode assumes bay sizes in metres; the layer
   itself may be in any CRS.
+- For *Fetch BGT Parking Areas*: internet access to `api.pdok.nl`. The
+  request goes through QGIS's own network settings, so a proxy set under
+  *Settings ▸ Options ▸ Network* is used.
 
 ## Installation
 
@@ -65,10 +80,8 @@ Plugins ▸ Installed*.
 
 QGIS 3 and QGIS 4 keep their plugins in separate profile folders. If you use
 both, install Equalyzer in each; otherwise one of them keeps running an older
-copy, recognisable by a missing *Split into Parking Bays* button.
-
-The five actions appear on the *Equalyzer* toolbar and under *Plugins ▸
-Equalyzer*.
+copy. The *Equalyzer* toolbar should show five buttons (see *The toolbar*);
+fewer means an older copy.
 
 ## Parking bays
 
@@ -199,8 +212,9 @@ ends (30°)`, and flags:
 - slanted ends that are not parallel;
 - a curved double row, which is left to you;
 - a strip that fills less than 90 % of its bounding rectangle (or, with
-  slanted ends that are followed, of its bounding parallelogram), which
-  means a curve or a ragged outline.
+  slanted ends that are followed, of its bounding parallelogram) and is not
+  a curve Equalyzer can follow, which means a sharp corner or a ragged
+  outline.
 
 All values are remembered between sessions.
 
@@ -398,6 +412,31 @@ Stored with QGIS's own settings, under `Equalyzer/`:
 | `dialogGeometry` | size and position of the dialog |
 | `debug` | log every step, see *Diagnostics* |
 
+## Tips
+
+**Keep BGT areas from coming in twice.** Give your parking layer a text
+field `lokaal_id` before you fetch from the BGT. *Fetch BGT Parking Areas*
+then skips areas that are already there, and the bays cut from an area
+inherit its id, so a street you have done is not fetched again. Without the
+field, fetching two overlapping views adds the shared strips twice, and
+after splitting every bay lies twice on top of itself.
+
+**Find bays that lie twice.** Set the layer's fill to 50 % opacity: doubled
+bays show darker. To select them all, use *Select by Expression* with
+
+    count($id, group_by := geom_to_wkt($geometry, 3)) > 1
+
+which selects both copies of every bay that has an exact twin. To remove
+only the extra copies, switch on editing, select with
+
+    $id <> minimum($id, group_by := geom_to_wkt($geometry, 3))
+
+and delete the selection. Of each group the bay with the lowest id stays;
+it is one step, so Ctrl+Z takes it back. These expressions find exact
+copies, the kind that comes from adding something twice. For polygons that
+are almost but not quite equal, *Processing ▸ Delete duplicate geometries*
+is more lenient; it writes a new layer instead of changing yours.
+
 ## Known limitations
 
 - Angled parking in a strip that is not a parallelogram, for instance with
@@ -423,10 +462,12 @@ Stored with QGIS's own settings, under `Equalyzer/`:
     ├── icon_*.png             toolbar icons
     ├── docs/                  images for this README
     └── tests/                 unit tests and QGIS stubs
+        └── data/              real BGT parking areas used by the tests
 
-`equal_parts.py` and `parking.py` have pure-Python cores; everything that
-depends on a QGIS version sits in one compatibility block at the top of
-`polygon_splitter.py`.
+`equal_parts.py`, `parking.py` and `bgt.py` have pure-Python cores that are
+tested without QGIS; `bgt.py` takes the HTTP call as an argument, so its
+tests run against a stand-in for PDOK. Everything that depends on a QGIS
+version sits in one compatibility block at the top of `polygon_splitter.py`.
 
 ### Tests
 
@@ -482,8 +523,9 @@ Log Messages panel usually says why; please include it.
 
 This is a fork of Equalyzer by Abel Koszeghy
 (https://github.com/danzig666/Equalyzer), maintained by Jay. The fork
-rewrote the splitting engine and added parking-bay mode and QGIS 4 support.
-MIT licence, see `LICENSE`.
+rewrote the splitting engine and added QGIS 4 support, parking-bay mode
+(with slanted ends, double rows and curved strips), Square Corners and
+fetching BGT parking areas. MIT licence, see `LICENSE`.
 
 ## In het kort
 
@@ -500,6 +542,7 @@ eigen laag vervangen, als één stap die je met Ctrl+Z terugdraait. Met de
 knop *Square Corners*, of de toets Q zoals in JOSM, krijgen de geselecteerde
 vlakken eerst rechte hoeken. *Fetch BGT Parking Areas* haalt de
 parkeervlakken uit de BGT voor het kaartbeeld op, alleen de huidige versies,
-en zet ze geselecteerd in de actieve laag. Smalle langsparkeerstroken vanaf
+en zet ze geselecteerd in de actieve laag; geef die laag een tekstveld
+`lokaal_id`, dan komt er niets dubbel in. Smalle langsparkeerstroken vanaf
 1,7 m en blokken van twee rijen kop-aan-kop worden herkend. Werkt in
 RD, in WGS84 en in Web Mercator.
