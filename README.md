@@ -515,8 +515,7 @@ too.
 
 ## Issues and contact
 
-Report problems at https://github.com/jeroenrijsdijk/Equalyzer/issues, or
-mail Jay at jri@rvmk.nl. When a split goes wrong, the *Equalyzer* tab of the
+Report problems at https://github.com/jeroenrijsdijk/Equalyzer/issues. When a split goes wrong, the *Equalyzer* tab of the
 Log Messages panel usually says why; please include it.
 
 ## Credits and licence
